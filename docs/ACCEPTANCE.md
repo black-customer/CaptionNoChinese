@@ -4,7 +4,10 @@
 
 - Windows / Node.js 24.13.0 下，`npm run check` 通过 80 项测试，已重建两个脚本产物。测试覆盖前序画面数量、压缩数据上限、暂停及换源清理、受限画面降级、JSON v1 往返、离线队列、回执和去重。
 - 独立配置的无头 Edge 下，`npm run test:browser` 通过 17 项测试。模拟播放器播放时按 `C`，Fluent 离线时可正常保存并显示待同步数。模拟恢复连接后，收到主图、两张前序图、软字幕和遮罩位置，刷新后未重复发送。桌面和 390 px 视口布局检查通过。
-- 现场待验收。在 Edge 脚本管理器中覆盖升级并配对实际运行在 `localhost:8082` 的 Fluent。用真实 B 站双语视频迟按约 1 秒抓拍、暂停和切集，检查前序画面及实时遮罩位置。关闭 Fluent 后连续记录四条，再启动 Fluent 并切回 B 站，核对待同步数归零及入箱去重。真实播放开销和脚本猫商店同步分别核对。
+- 发布提交 `4fcf637` 的 GitHub Actions 检查与浏览器测试通过。[CI 运行记录](https://github.com/black-customer/CaptionNoChinese/actions/runs/47133126032)
+- 真实 B 站单项检查。无账号的临时 Edge 配置直接载入 v3.2.0。在公开视频第 2 P 播放时按 `C`，视频继续播放，IndexedDB 留存主帧、约 3.0 秒和 1.5 秒前的两张前序画面以及遮罩位置。[植物学双语合集第 2 P](https://www.bilibili.com/video/BV1NE421A72S/?p=2)
+- 现场待验收。在 Edge 脚本管理器中覆盖升级并配对实际运行在 `localhost:8082` 的 Fluent。用真实 B 站双语视频核对软字幕抓取、切集行为和播放开销。关闭 Fluent 后连续记录四条，再启动 Fluent 并切回 B 站，核对待同步数归零及入箱去重。
+- 2026-12-03 核对发布渠道时，GitHub Release 已附 v3.2.0 安装脚本，ScriptCat 商店仍显示 v3.1.1。[GitHub Release](https://github.com/black-customer/CaptionNoChinese/releases/tag/v3.2.0) · [ScriptCat 商店](https://scriptcat.org/zh-CN/script-show-page/7906)
 
 ## v3.1.1 备注补记
 
