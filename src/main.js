@@ -1,6 +1,6 @@
 import { createRepository } from './storage.js';
 import { createPlayerAdapter, formatTime } from './player.js';
-import { createConfigStore } from './config.js';
+import { createConfigStore, DEFAULT_SYNC_BASE } from './config.js';
 import { createNotebook } from './notebook.js';
 import { createSync, normalizeSyncBase } from './sync.js';
 import { getDeepActiveElement, isEditableEvent as editable } from './editable.js';
@@ -49,6 +49,7 @@ function start() {
   let edit = false, peek = false, wheeling = false, captureBusy = false, initialized = false;
   let hideTimer, wheelTimer, saveTimer, toastTimer, frame, drag, configSeries;
   let countGeneration = 0, panelReturnFocus;
+  let syncGeneration = 0, syncView = null, dockSync = null;
   let geometryDirty = false;
   const notification = el('div', 'bcm-notification'); notification.hidden = true;
   notification.setAttribute('role', 'status'); notification.setAttribute('aria-live', 'polite');
@@ -87,6 +88,39 @@ function start() {
     clearTimeout(toastTimer); toastTimer = setTimeout(() => { notification.hidden = true; }, duration);
   }
   const fail = error => notify(error?.message || '操作失败，请重试。', { kind: 'error' });
+
+  function syncControls() {
+    const group = el('span', 'bcm-sync-controls'); group.hidden = true;
+    const badge = el('span', 'bcm-sync-badge'); badge.hidden = true;
+    const link = el('a', 'bcm-sync-link', '打开 Fluent 开练 ↗');
+    link.target = '_blank'; link.rel = 'noopener noreferrer';
+    link.addEventListener('click', event => event.stopPropagation());
+    group.append(badge, link);
+    return group;
+  }
+  function renderSyncStatus(group) {
+    if (!group) return;
+    group.hidden = !syncView;
+    const [badge, link] = group.children;
+    badge.hidden = !syncView?.pending;
+    const label = syncView?.pending ? `待同步 ${syncView.pending}` : '';
+    if (badge.textContent !== label) badge.textContent = label;
+    if (syncView) link.href = syncView.href;
+    else link.removeAttribute('href');
+  }
+  const notebookSync = syncControls();
+  async function refreshSyncStatus() {
+    const generation = ++syncGeneration;
+    const status = await sync.status().catch(() => null);
+    if (generation !== syncGeneration) return;
+    syncView = status;
+    renderSyncStatus(notebookSync);
+    renderSyncStatus(dockSync);
+  }
+  function catchUp() {
+    void refreshSyncStatus();
+    if (settings.getSync().auto && !document.hidden) void sync.syncPending().then(refreshSyncStatus);
+  }
   const panel = el('section', 'bcm-panel'); panel.hidden = true; panel.inert = true;
   root.append(panel);
   function closePanel() {
@@ -208,18 +242,19 @@ function start() {
     }
     form.append(shortcutSection);
     const desktopSection = el('fieldset', 'bcm-shortcut-section');
-    desktopSection.append(el('legend', '', '同步到本机英语学习器'));
+    desktopSection.append(el('legend', '', '同步到本机 Fluent'));
     const baseLabel = el('label');
     baseLabel.append(el('span', '', '本机地址'));
     const baseInput = el('input');
-    baseInput.type = 'text'; baseInput.autocomplete = 'off';
+    baseInput.type = 'text'; baseInput.autocomplete = 'off'; baseInput.placeholder = DEFAULT_SYNC_BASE;
     const savedSync = settings.getSync();
     baseInput.value = savedSync.base;
     baseLabel.append(baseInput);
     const autoLabel = el('label');
     const autoInput = el('input'); autoInput.type = 'checkbox'; autoInput.checked = savedSync.auto;
     autoLabel.append(el('span', '', '记录后自动发送'), autoInput);
-    const syncStatus = el('p', 'bcm-shortcut-hint', savedSync.token ? '已保存配对码。' : '配对码请从桌面端设置获取。');
+    const syncStatus = el('p', 'bcm-shortcut-hint', savedSync.token ? '已保存配对码。' : '在 Fluent 的「B 站看剧」配对设置中生成配对码。');
+    const autoHint = el('p', 'bcm-shortcut-hint', '自动发送开启后，离线记录会在打开页面、切回此页或打开记录库时尝试补传。');
     syncStatus.setAttribute('role', 'status');
     const pairActions = el('div', 'bcm-panel-actions');
     const trusted = (event, action) => {
@@ -232,15 +267,17 @@ function start() {
       if (!/^[\w-]{1,128}$/.test(token)) throw new Error('配对码格式无效');
       settings.setSync({ base, token, auto: autoInput.checked });
       syncStatus.textContent = '配对码已保存，可以测试连接。';
+      catchUp();
     })), button('测试连接', event => trusted(event, async () => {
       await sync.ping({ base: baseInput.value, token: settings.getSync().token });
       syncStatus.textContent = '桌面学习器连接正常。';
     })), button('清除配对', event => trusted(event, () => {
-      settings.setSync({ base: savedSync.base, token: '', auto: false });
+      settings.setSync({ base: settings.getSync().base, token: '', auto: false });
       autoInput.checked = false;
       syncStatus.textContent = '已清除配对。场景仍可通过 JSON 导出。';
+      catchUp();
     })));
-    desktopSection.append(baseLabel, autoLabel, pairActions, syncStatus);
+    desktopSection.append(baseLabel, autoLabel, autoHint, pairActions, syncStatus);
     form.append(desktopSection);
     const actions = el('div', 'bcm-panel-actions');
     const submit = el('button', 'bcm-primary', '保存设置'); submit.type = 'submit';
@@ -261,6 +298,7 @@ function start() {
         try {
           settings.setSync({ base: normalizeSyncBase(baseInput.value), token: pairing.token,
             auto: autoInput.checked });
+          catchUp();
         } catch (error) { syncStatus.textContent = error.message; return; }
       }
       try {
@@ -271,8 +309,9 @@ function start() {
     });
     panel.append(form); inputs.get('mode').focus();
   }
-  const notebook = createNotebook({ repo, player, notify, version: VERSION, onChange: updateCount,
-    onHelp: showHelp, onSettings: showSettings, onSync: ids => sync.push(ids) });
+  const notebook = createNotebook({ repo, player, notify, version: VERSION, syncControls: notebookSync,
+    onChange: () => Promise.all([updateCount(), refreshSyncStatus()]), onOpen: catchUp,
+    onHelp: showHelp, onSettings: showSettings, onSync: ids => sync.push(ids).finally(refreshSyncStatus) });
   root.append(notebook.element);
 
   async function updateCount() {
@@ -330,26 +369,21 @@ function start() {
     if (captureBusy || !snapshot) return;
     captureBusy = true;
     try {
-      const current = player.getCurrent(); const time = player.getTime();
-      let shot;
-      try { shot = await player.capture(); }
-      catch (error) {
-        if (!['FRAME_UNAVAILABLE', 'CAPTURE_FAILED', 'CAPTURE_TIMEOUT'].includes(error.code)) throw error;
-        if (!current || time === null || !current.sourceReady) throw error;
-        // An unavailable image must not erase the useful source bookmark.
-        shot = { identity: current.identity, time, imageBlob: null };
-      }
+      const current = player.getCurrent();
+      const geometry = current?.identity.seriesId === configSeries ? config : settings.get(current?.identity.seriesId);
+      const { left, top, width, height } = geometry;
+      const shot = await player.capture();
       const note = {
         id: `note_${crypto.randomUUID()}`, ...shot.identity, time: shot.time, timeStr: formatTime(shot.time),
-        userNote: '', createdAt: Date.now(),
+        userNote: '', createdAt: Date.now(), maskRect: { left, top, width, height },
       };
       if (shot.imageBlob) note.imageBlob = shot.imageBlob;
+      if (shot.contextFrames) note.contextFrames = shot.contextFrames;
+      if (shot.captionText) note.captionText = shot.captionText;
       await repo.save(note);
-      const pairing = settings.getSync();
-      if (event?.isTrusted && pairing.token && pairing.auto) {
-        void sync.push([note.id]).catch(error => notify(`记录已留在本机，暂未发送 · ${error.message}`));
-      }
       notify(shot.imageBlob ? `已记录 ${note.timeStr}` : `已记录 ${note.timeStr}，截图不可用`, { kind: 'success', duration: 1600 });
+      if (event?.isTrusted) catchUp();
+      else void refreshSyncStatus();
       void updateCount();
       if (notebook.isOpen()) void notebook.refresh();
     } catch (error) { fail(error); }
@@ -363,7 +397,7 @@ function start() {
   function mount(current) {
     cancelDrag();
     mountAbort?.abort(); resizeObserver?.disconnect(); clearTimeout(hideTimer);
-    mask?.remove(); dock?.remove(); mask = dock = null;
+    mask?.remove(); dock?.remove(); mask = dock = dockSync = null;
     if (container?.dataset.bcmPositionOwner === VERSION) {
       container.style.position = container.dataset.bcmPreviousPosition || ''; delete container.dataset.bcmPositionOwner; delete container.dataset.bcmPreviousPosition;
     }
@@ -414,6 +448,9 @@ function start() {
       const b = button(title, event => { try { action(event); } catch (error) { fail(error); } }, name === 'version' ? 'bcm-version-button' : '');
       b.dataset.action = name; dock.append(b);
     }
+    dockSync = syncControls();
+    renderSyncStatus(dockSync);
+    dock.append(dockSync);
     container.append(mask, dock);
     container.addEventListener('pointermove', wakeDock, { signal, passive: true });
     container.addEventListener('pointerenter', wakeDock, { signal, passive: true });
@@ -502,11 +539,14 @@ function start() {
     if (!notification.hidden) schedulePaint();
   }, { capture: true, passive: true, signal: events.signal });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && snapshot) {
+    if (document.hidden) return;
+    catchUp();
+    if (snapshot) {
       config = settings.get(configSeries); peek = false; paint(); updateCount();
       if (notebook.isOpen()) void notebook.refresh();
     }
   }, { signal: events.signal });
+  window.addEventListener('pageshow', event => { if (event.persisted) catchUp(); }, { signal: events.signal });
   window.addEventListener('pagehide', () => { saveGeometry(); }, { signal: events.signal });
   window.addEventListener('unload', () => {
     unsubscribe(); player.dispose(); notebook.dispose(); settings.dispose(); repo.close();
@@ -514,6 +554,7 @@ function start() {
     for (const timer of [hideTimer, wheelTimer, saveTimer, toastTimer]) clearTimeout(timer);
     if (frame != null) cancelAnimationFrame(frame);
   }, { once: true });
+  catchUp();
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });

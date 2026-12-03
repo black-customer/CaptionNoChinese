@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { IDBFactory } from 'fake-indexeddb';
 import { createSync, normalizeSyncBase } from '../src/sync.js';
+import { createRepository } from '../src/storage.js';
 
 test('only the two explicit HTTP loopback hosts are accepted', () => {
     assert.equal(normalizeSyncBase('http://localhost:8765/'), 'http://localhost:8765');
@@ -87,4 +89,50 @@ test('manual sync sends edited notes from current and legacy receipts only once'
     assert.equal((await sync.push(ids)).updated, 3);
     assert.equal((await sync.push(ids)).skipped, 4);
     assert.deepEqual(sent, ['补记一', '补记一', '补记二', '补记三']);
+});
+
+test('catch-up probes only when needed and resumes from committed receipts after reconnection', async t => {
+    const repo = createRepository({ indexedDB: new IDBFactory(), localStorage: null });
+    t.after(() => repo.close());
+    const pairing = { base: 'http://localhost:8082', token: 'paired', auto: true };
+    const calls = [];
+    let connection = 'offline';
+    const sync = createSync({ repo, read: () => pairing,
+        request(options) {
+            const id = options.data && JSON.parse(options.data).notes[0].id;
+            calls.push(id ?? 'ping');
+            const respond = body => options.onload({ status: 200, responseText: JSON.stringify(body), finalUrl: options.url });
+            if (!id) {
+                assert.equal(options.timeout, 2000);
+                if (connection === 'offline') options.ontimeout();
+                else respond({ ok: true, app: 'fluent', protocol: 2 });
+            } else if (id === 'b' && connection === 'unstable') options.onerror();
+            else respond(id === 'b' ? { imported: 0, updated: 0, duplicates: 1 } : { imported: 1, updated: 0, duplicates: 0 });
+        },
+    });
+    await sync.syncPending();
+    assert.deepEqual(calls, []);
+    await repo.save({ id: 'a', seriesId: 's', createdAt: 1 });
+    await repo.save({ id: 'b', seriesId: 's', createdAt: 2 });
+    await Promise.all([sync.syncPending(), sync.syncPending()]);
+    assert.deepEqual(calls, ['ping']);
+    assert.equal((await sync.status()).pending, 2);
+
+    connection = 'unstable';
+    await sync.syncPending();
+    assert.deepEqual(calls, ['ping', 'ping', 'a', 'b']);
+    assert.equal((await sync.status()).pending, 1);
+
+    connection = 'online';
+    await sync.syncPending();
+    await sync.syncPending();
+    assert.deepEqual(calls, ['ping', 'ping', 'a', 'b', 'ping', 'b']);
+    assert.deepEqual(await sync.status(), { href: 'http://localhost:8082/bridge?tab=scenes', pending: 0 });
+    await repo.update('a', { userNote: '补记' });
+    assert.equal((await sync.status()).pending, 1);
+    pairing.auto = false;
+    await sync.syncPending();
+    assert.equal(calls.length, 6);
+    pairing.token = 'new-pairing';
+    assert.equal((await sync.status()).pending, 2);
 });

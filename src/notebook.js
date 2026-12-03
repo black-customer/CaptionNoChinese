@@ -156,7 +156,8 @@ function exportHtml({ notes, exportedAt }, scopeLabel) {
 }
 
 /** Non-modal notebook. The caller owns attachment and fullscreen placement. */
-export function createNotebook({ repo, player, notify = () => {}, version = '3.1.1', onChange = () => {}, onHelp, onSettings, onSync }) {
+export function createNotebook({ repo, player, notify = () => {}, version = '3.2.0',
+    onChange = () => {}, onOpen, onHelp, onSettings, onSync, syncControls }) {
     let opened = false;
     let disposed = false;
     let offset = 0;
@@ -207,6 +208,7 @@ export function createNotebook({ repo, player, notify = () => {}, version = '3.1
     utilities.append(closeButton);
     heading.append(title, utilities);
     header.append(heading, subtitle, headerActions);
+    if (syncControls) headerActions.append(syncControls);
 
     const scroll = node('div', 'bcm-notebook-scroll');
     const filters = node('section', 'bcm-filters');
@@ -347,6 +349,7 @@ export function createNotebook({ repo, player, notify = () => {}, version = '3.1
                         draft.patch = {};
                     }
                 }
+                signalChange();
                 return true;
             } catch (error) {
                 draft.error = error;
@@ -666,6 +669,7 @@ export function createNotebook({ repo, player, notify = () => {}, version = '3.1
         element.hidden = false;
         element.inert = false;
         element.focus({ preventScroll: true });
+        onOpen?.();
         await refresh();
     }
 

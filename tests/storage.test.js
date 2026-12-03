@@ -62,6 +62,54 @@ function abortableFactory(factory) {
     return control;
 }
 
+test('optional scene context survives notes, sync and v1 backup round trips alongside old cards', async t => {
+    const { repository } = repoFixture();
+    const { repository: restored } = repoFixture();
+    t.after(() => { repository.close(); restored.close(); });
+    const maskRect = { left: 5, top: 81.5, width: 90, height: 8 };
+    const contextFrames = [
+        { offsetSec: -3, imageBlob: new Blob([Uint8Array.of(255, 216, 255)], { type: 'image/jpeg' }) },
+        { offsetSec: -1.5, imageUrl: IMAGE }
+    ];
+    await repository.importBackup(backup([note('old')]));
+    await repository.save(note('new', { maskRect, captionText: 'See you tomorrow.', contextFrames }));
+    await repository.update('new', { userNote: 'A later revision', imageUrl: IMAGE });
+    const list = await repository.list();
+    assert.deepEqual(list.notes.find(item => item.id === 'new').maskRect, maskRect);
+    assert.equal(list.notes.find(item => item.id === 'new').contextFrames, undefined);
+
+    const payload = await repository.syncNote('new');
+    const saved = await repository.exportBackup();
+    assert.equal(saved.schemaVersion, 1);
+    assert.deepEqual(saved.notes.find(item => item.id === 'new'), payload);
+    assert.deepEqual(payload.maskRect, maskRect);
+    assert.equal(payload.captionText, 'See you tomorrow.');
+    assert.deepEqual(payload.contextFrames, contextFrames.map(({ offsetSec }) => ({ offsetSec, imageUrl: IMAGE })));
+    const imageFree = await repository.exportBackup({ includeImages: false });
+    assert.equal(imageFree.notes.find(item => item.id === 'new').contextFrames, undefined);
+    await restored.importBackup(JSON.parse(JSON.stringify(saved)));
+    assert.equal((await restored.get('old')).maskRect, undefined);
+    assert.deepEqual(await restored.syncNote('new'), payload);
+});
+
+test('invalid scene geometry, captions and context images are rejected before backup writes', async t => {
+    const { repository } = repoFixture();
+    t.after(() => repository.close());
+    const frame = { offsetSec: -1.5, imageUrl: IMAGE };
+    for (const fields of [
+        { maskRect: { left: Infinity, top: 84, width: 70, height: 7 } },
+        { maskRect: { left: 15, top: 84, width: 70, height: undefined } },
+        { captionText: 'x'.repeat(501) },
+        { contextFrames: [frame, frame, frame] },
+        { contextFrames: [{ ...frame, offsetSec: 0 }] },
+        { contextFrames: [{ ...frame, imageUrl: 'data:image/jpeg;base64,' + 'A'.repeat(2_796_208) }] },
+        { contextFrames: [{ offsetSec: -1.5, imageBlob: new Blob(['image'], { type: 'image/jpeg' }) }] },
+    ]) {
+        await assert.rejects(repository.importBackup(backup([note('valid'), note('invalid', fields)])));
+    }
+    assert.equal(await repository.count(), 0);
+});
+
 test('save/get commits metadata and media; source URL becomes HTTPS', async t => {
     const { repository, indexedDB } = repoFixture();
     t.after(() => repository.close());

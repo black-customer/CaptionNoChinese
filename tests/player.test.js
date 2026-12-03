@@ -26,6 +26,8 @@ function fixture({ url = URL_ONE, canvasMode = false, readyState = 4, toBlob = n
     const scripts = [];
     const observers = [];
     const containers = [];
+    const captions = [];
+    const canvases = [];
     const rect = { left: 100, top: 100, width: 1280, height: 720, right: 1380, bottom: 820 };
     const makeContainer = (bounds = rect) => {
         const container = {
@@ -65,12 +67,13 @@ function fixture({ url = URL_ONE, canvasMode = false, readyState = 4, toBlob = n
             if (selector === 'script') return scripts;
             if (selector === 'video, bwp-video') return containers.flatMap(item => item.querySelectorAll(selector));
             if (selector.startsWith('.bpx-player-video-wrap,')) return containers;
+            if (selector === '.bpx-player-subtitle-panel-text') return captions;
             return [];
         },
         querySelector() { return null; },
         createElement(tag) {
             assert.equal(tag, 'canvas');
-            return {
+            const canvas = {
                 width: 0, height: 0,
                 getContext() { return { drawImage: (...args) => draws.push(args) }; },
                 toBlob(callback, type, quality) {
@@ -78,6 +81,8 @@ function fixture({ url = URL_ONE, canvasMode = false, readyState = 4, toBlob = n
                     else callback(new Blob(['image'], { type }));
                 }
             };
+            canvases.push(canvas);
+            return canvas;
         }
     });
     const window = eventTarget({
@@ -108,7 +113,7 @@ function fixture({ url = URL_ONE, canvasMode = false, readyState = 4, toBlob = n
         }
         now = target;
     }
-    return { window, document, container, media, drawable, timers, navigations, draws, scripts, observers, containers,
+    return { window, document, container, media, drawable, timers, navigations, draws, scripts, observers, containers, captions, canvases,
         makeContainer, makeElement, advance };
 }
 
@@ -183,6 +188,81 @@ test('capture uses the video time and asynchronous JPEG Blob at a maximum of 960
     assert.equal(env.draws[0][0], env.media);
     adapter.dispose();
     assert.equal(env.timers.size, 0);
+});
+
+test('pre-capture reuses a small canvas, keeps only recent frames and reads visible soft subtitles', async t => {
+    const env = fixture();
+    const adapter = createPlayerAdapter(env);
+    t.after(() => adapter.dispose());
+    env.captions.push(
+        { getBoundingClientRect: () => env.container.bounds, style: {}, textContent: ' The line you heard. ' },
+        { getBoundingClientRect: () => env.container.bounds, style: { display: 'none' }, textContent: 'Hidden' }
+    );
+    for (const seconds of [120, 121.5, 123]) {
+        env.media.currentTime = seconds;
+        env.advance(1500);
+    }
+    env.media.currentTime = 124.5;
+    const result = await adapter.capture();
+    assert.equal(result.captionText, 'The line you heard.');
+    assert.deepEqual(result.contextFrames.map(frame => frame.offsetSec), [-3, -1.5]);
+    assert.ok(result.contextFrames.every(frame => frame.imageBlob.type === 'image/jpeg'));
+    assert.deepEqual(env.draws.map(args => args[3]), [640, 640, 640, 960]);
+    assert.equal(env.canvases.length, 2);
+    env.media.currentTime = 127;
+    assert.deepEqual((await adapter.capture()).contextFrames.map(frame => frame.offsetSec), [-4]);
+});
+
+test('pre-capture enforces the compressed byte limit and releases frames on pause, hide and source change', async t => {
+    const env = fixture({ toBlob: (callback, type, quality) =>
+        callback(new Blob([new Uint8Array(quality === 0.72 ? 80_000 : 1)], { type })) });
+    const adapter = createPlayerAdapter(env);
+    t.after(() => adapter.dispose());
+    function sample(time) {
+        env.media.currentTime = time;
+        env.advance(1500);
+    }
+    sample(20);
+    sample(21.5);
+    env.media.currentTime = 23;
+    const capture = await adapter.capture();
+    assert.deepEqual(capture.contextFrames.map(frame => frame.imageBlob.size), [80_000]);
+    env.media.paused = true;
+    env.document.dispatch('pause', { target: env.media });
+    assert.equal(env.canvases[0].width, 0);
+    assert.equal((await adapter.capture()).contextFrames, undefined);
+    env.media.paused = false;
+    env.document.dispatch('play', { target: env.media });
+    env.advance(100);
+    sample(24.5);
+    env.document.hidden = true;
+    env.document.dispatch('visibilitychange');
+    const draws = env.draws.length;
+    env.advance(3000);
+    assert.equal(env.draws.length, draws);
+    env.document.hidden = false;
+    env.document.dispatch('visibilitychange');
+    env.advance(100);
+    sample(28);
+    env.window.history.pushState({}, '', `${URL_ONE}?p=2`);
+    env.document.dispatch('loadedmetadata', { target: env.media });
+    env.media.currentTime = 29.5;
+    assert.equal((await adapter.capture()).contextFrames, undefined);
+    sample(31);
+    env.window.dispatch('pagehide');
+    assert.equal(env.canvases.at(-1).width, 0);
+});
+
+test('restricted canvas still returns a reliable bookmark', async t => {
+    const env = fixture({ toBlob: () => { throw new DOMException('Tainted canvas', 'SecurityError'); } });
+    const adapter = createPlayerAdapter(env);
+    t.after(() => adapter.dispose());
+    env.advance(3000);
+    assert.equal(env.draws.length, 1);
+    const shot = await adapter.capture();
+    assert.equal(shot.imageBlob, null);
+    assert.equal(shot.time, 123.5);
+    assert.equal(shot.identity.source.url, URL_ONE);
 });
 
 test('canvas rendering captures the canvas but reads time from the same playback controller', async () => {
@@ -315,7 +395,7 @@ test('subscriptions coalesce DOM changes and only emit changed player identities
     const seen = [];
     const unsubscribe = adapter.subscribe(snapshot => seen.push(snapshot?.identity.source.sourceId));
     for (let i = 0; i < 20; i++) env.observers[0].callback([]);
-    assert.equal(env.timers.size, 1);
+    assert.equal(env.timers.size, 2);
     env.advance(100);
     assert.equal(seen.length, 1);
     env.window.history.pushState({}, '', `${URL_ONE}?p=2`);

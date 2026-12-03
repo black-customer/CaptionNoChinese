@@ -27,7 +27,7 @@
   text-align: start;
 }
 
-.bcm-root [hidden], .bcm-dock[hidden], .bcm-mask[hidden] { display: none !important; }
+.bcm-root [hidden], .bcm-dock [hidden], .bcm-dock[hidden], .bcm-mask[hidden] { display: none !important; }
 .bcm-root *, .bcm-dock, .bcm-dock *, .bcm-mask * { box-sizing: border-box; }
 .bcm-root :focus-visible, .bcm-theme :focus-visible { outline: 2px solid var(--bcm-focus); outline-offset: 2px; }
 .bcm-root button, .bcm-root input, .bcm-root select, .bcm-root textarea, .bcm-theme button { font: inherit; }
@@ -131,7 +131,7 @@
   right: var(--bcm-dock-right, 176px);
   z-index: 100;
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   max-width: calc(100% - 24px);
@@ -149,6 +149,22 @@
 }
 .bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }
 .bcm-dock .bcm-version-button { color: var(--bcm-muted); }
+.bcm-sync-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+}
+.bcm-dock .bcm-sync-controls { padding-inline: 6px 2px; }
+.bcm-sync-badge {
+  padding: 2px 6px;
+  border-radius: 8px;
+  background: var(--bcm-subtle);
+  color: var(--bcm-muted);
+  white-space: nowrap;
+}
+.bcm-sync-link { color: var(--bcm-text); text-decoration: underline; text-underline-offset: 2px; }
 
 .bcm-notification {
   position: absolute;

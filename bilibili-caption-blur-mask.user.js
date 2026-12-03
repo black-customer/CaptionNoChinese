@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 剧集双语字幕羽化遮罩与生词本 (看剧学英语)
 // @namespace    https://github.com/CaptionNoChinese
-// @version      3.1.1
+// @version      3.2.0
 // @description  中文字幕遮罩、单键静默记录、按集整理备注，以及 JSON、Markdown 和 HTML 导出。
 // @author       black-customer
 // @homepageURL  https://github.com/black-customer/CaptionNoChinese
@@ -36,6 +36,9 @@
   var SEEK_PARAM = "bcm_seek";
   var SOURCE_PARAM = "bcm_source";
   var MAX_JSON_LENGTH = 2e6;
+  var PRE_CAPTURE_INTERVAL = 1500;
+  var PRE_CAPTURE_BYTES = 15e4;
+  var CAPTION_SELECTOR = ".bpx-player-subtitle-panel-text";
   function playerError(code, message, cause) {
     const error = new Error(message);
     error.code = code;
@@ -259,6 +262,10 @@
     let pendingResume = null;
     let identityCache = null;
     let identityDirty = true;
+    let preCapture = null;
+    let preCaptureTimer = null;
+    let encodingFrame = false;
+    let pageHidden = false;
     function queryAll(root, selector) {
       try {
         return Array.from(root?.querySelectorAll?.(selector) ?? []);
@@ -437,6 +444,79 @@
       const media = snapshot?.media;
       return Boolean(snapshot?.sourceReady && media && typeof media.currentTime === "number" && (typeof media.readyState === "number" ? media.readyState >= 1 : Number.isFinite(media.duration) && media.duration > 0));
     }
+    function drawFrame(canvas, drawable, maxWidth, maxHeight = Infinity) {
+      if (!drawable || drawable.tagName?.toLowerCase() === "video" && typeof drawable.readyState === "number" && drawable.readyState < 2) {
+        throw playerError("FRAME_UNAVAILABLE", "当前视频画面尚未就绪，可保存时间书签");
+      }
+      const sourceWidth = drawable.videoWidth || drawable.width;
+      const sourceHeight = drawable.videoHeight || drawable.height;
+      if (!(sourceWidth > 0 && sourceHeight > 0)) throw playerError("FRAME_UNAVAILABLE", "当前视频画面尚未就绪");
+      const scale = Math.min(1, maxWidth / sourceWidth, maxHeight / sourceHeight);
+      const width = Math.max(1, Math.round(sourceWidth * scale));
+      const height = Math.max(1, Math.round(sourceHeight * scale));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Canvas 2D context unavailable");
+      context.drawImage(drawable, 0, 0, width, height);
+      return { width, height };
+    }
+    function clearPreCapture() {
+      clearTimer(preCaptureTimer);
+      preCaptureTimer = null;
+      if (preCapture?.canvas) preCapture.canvas.width = preCapture.canvas.height = 0;
+      if (preCapture) preCapture.frames.length = 0;
+      preCapture = null;
+    }
+    function updatePreCapture(snapshot) {
+      const media = snapshot?.media;
+      if (pageHidden || document2.hidden || !ready(snapshot) || !snapshot.drawable || media.paused || media.ended || media.seeking) {
+        clearPreCapture();
+        return;
+      }
+      const sourceId = snapshot.identity.source.sourceId;
+      const resource = mediaResource(media);
+      if (preCapture?.media !== media || preCapture.drawable !== snapshot.drawable || preCapture.sourceId !== sourceId || preCapture.resource !== resource) {
+        clearPreCapture();
+        preCapture = { media, drawable: snapshot.drawable, sourceId, resource, frames: [] };
+      }
+      if (!preCapture.blocked && preCaptureTimer === null) preCaptureTimer = setTimer(sampleFrame, PRE_CAPTURE_INTERVAL);
+    }
+    function sampleFrame() {
+      preCaptureTimer = null;
+      const previous = preCapture;
+      updatePreCapture(getCurrent());
+      if (!previous || preCapture !== previous || encodingFrame) return;
+      const { media, drawable, frames } = previous;
+      const time = media.currentTime;
+      if (!Number.isFinite(time) || time < 0 || frames.at(-1)?.time === time) return;
+      try {
+        const canvas = previous.canvas ??= document2.createElement("canvas");
+        drawFrame(canvas, drawable, 640, 640);
+        encodingFrame = true;
+        canvas.toBlob((blob) => {
+          encodingFrame = false;
+          if (preCapture !== previous) return;
+          if (!blob || blob.type !== "image/jpeg" || !blob.size || blob.size >= PRE_CAPTURE_BYTES) return;
+          frames.push({ time, imageBlob: blob });
+          while (frames.length > 2 || frames.reduce((sum, frame) => sum + frame.imageBlob.size, 0) >= PRE_CAPTURE_BYTES) {
+            frames.shift();
+          }
+        }, "image/jpeg", 0.72);
+      } catch (error) {
+        encodingFrame = false;
+        if (error.code === "FRAME_UNAVAILABLE") return;
+        previous.blocked = true;
+        clearTimer(preCaptureTimer);
+        preCaptureTimer = null;
+        if (previous.canvas) previous.canvas.width = previous.canvas.height = 0;
+        previous.canvas = null;
+      }
+    }
+    function readCaption(container) {
+      const host = container.closest?.(".bpx-player-container, .squirtle-player, .bilibili-player") ?? document2;
+      return queryAll(host, CAPTION_SELECTOR).filter((element) => visible(element) && element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false).map((element) => element.textContent?.trim()).filter(Boolean).join("\n").slice(0, 500);
+    }
     function finishWaiter(waiter, error, snapshot) {
       waiting.delete(waiter);
       clearTimer(waiter.timer);
@@ -461,6 +541,7 @@
         recoveryAttempts = 0;
       }
       const snapshot = getCurrent();
+      updatePreCapture(snapshot);
       checkWaiters(snapshot);
       if (!sameSnapshot(lastSnapshot, snapshot)) {
         lastSnapshot = snapshot;
@@ -512,24 +593,18 @@
       if (!Number.isFinite(time) || time < 0) throw playerError("TIME_UNAVAILABLE", "当前播放器无法提供可靠的时间戳");
       if (!snapshot.sourceReady) throw playerError("SOURCE_NOT_READY", "视频正在切换，请画面就绪后再收藏");
       if (!ready(snapshot)) throw playerError("TIME_UNAVAILABLE", "播放器尚未就绪，请稍后收藏");
-      const drawable = snapshot.drawable;
-      if (!drawable) throw playerError("FRAME_UNAVAILABLE", "当前播放器暂不支持截图，可保存时间书签");
-      if (drawable.tagName?.toLowerCase() === "video" && typeof drawable.readyState === "number" && drawable.readyState < 2) {
-        throw playerError("FRAME_UNAVAILABLE", "当前视频画面尚未就绪，可保存时间书签");
-      }
-      const sourceWidth = drawable.videoWidth || drawable.width;
-      const sourceHeight = drawable.videoHeight || drawable.height;
-      if (!(sourceWidth > 0 && sourceHeight > 0)) throw playerError("FRAME_UNAVAILABLE", "当前视频画面尚未就绪");
-      const scale = Math.min(1, 960 / sourceWidth);
-      const width = Math.max(1, Math.round(sourceWidth * scale));
-      const height = Math.max(1, Math.round(sourceHeight * scale));
-      const canvas = document2.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
+      updatePreCapture(snapshot);
+      const result = { time, identity: snapshot.identity, imageBlob: null };
+      const captionText = readCaption(snapshot.container);
+      if (captionText) result.captionText = captionText;
+      const contextFrames = (preCapture?.frames ?? []).map((frame) => ({
+        offsetSec: frame.time - time,
+        imageBlob: frame.imageBlob
+      })).filter((frame) => frame.offsetSec >= -4.5 && frame.offsetSec <= -0.8);
+      if (contextFrames.length) result.contextFrames = contextFrames;
       try {
-        const context = canvas.getContext("2d");
-        if (!context) throw new Error("Canvas 2D context unavailable");
-        context.drawImage(drawable, 0, 0, width, height);
+        const canvas = document2.createElement("canvas");
+        const dimensions = drawFrame(canvas, snapshot.drawable, 960);
         const imageBlob = await new Promise((resolve, reject) => {
           const pending = { timer: null, cancel: null };
           const finish = (error, blob) => {
@@ -551,10 +626,10 @@
           }
         });
         if (disposed) throw playerError("DISPOSED", "播放器已关闭");
-        return { imageBlob, width, height, time, identity: snapshot.identity };
+        return { ...result, ...dimensions, imageBlob };
       } catch (error) {
-        if (typeof error.code === "string") throw error;
-        throw playerError("CAPTURE_FAILED", "当前画面无法截图，可保存时间书签", error);
+        if (disposed) throw playerError("DISPOSED", "播放器已关闭");
+        return result;
       }
     }
     function noteSource(note) {
@@ -569,6 +644,7 @@
       }
       const duration = current.media.duration;
       const target = Number.isFinite(duration) && duration > 0 ? Math.min(seconds, Math.max(0, duration - 0.05)) : seconds;
+      clearPreCapture();
       try {
         current.media.currentTime = Math.max(0, target);
       } catch (error) {
@@ -648,6 +724,7 @@
     function dispose() {
       if (disposed) return;
       disposed = true;
+      clearPreCapture();
       clearTimer(scheduled);
       clearTimer(recovery);
       for (const cleanup of cleanups.splice(0)) cleanup();
@@ -657,10 +734,24 @@
       lastSnapshot = null;
       identityCache = null;
     }
-    for (const type of ["popstate", "hashchange", "resize"]) listen(window2, type, schedule);
+    function scheduleNavigation() {
+      if (normalizeSource(observedHref)?.sourceId !== normalizeSource(window2.location.href)?.sourceId) clearPreCapture();
+      schedule();
+    }
+    for (const type of ["popstate", "hashchange"]) listen(window2, type, scheduleNavigation);
+    listen(window2, "resize", schedule);
+    listen(window2, "pagehide", () => {
+      pageHidden = true;
+      clearPreCapture();
+    });
+    listen(window2, "pageshow", () => {
+      pageHidden = false;
+      schedule();
+    });
     for (const type of ["loadedmetadata", "loadeddata"]) listen(document2, type, (event) => {
       const snapshot = getCurrent();
       if (snapshot?.media && (event.target === snapshot.media || snapshot.container.contains?.(event.target))) {
+        if (type === "loadedmetadata" && preCapture?.media === snapshot.media) clearPreCapture();
         mediaBindings.set(snapshot.media, {
           sourceId: snapshot.identity.source.sourceId,
           routeId: normalizeSource(window2.location.href)?.sourceId,
@@ -670,7 +761,15 @@
       }
       schedule();
     }, true);
-    for (const type of ["emptied", "play", "durationchange", "fullscreenchange", "visibilitychange"]) listen(document2, type, schedule, true);
+    for (const type of ["pause", "ended", "seeking", "emptied"]) listen(document2, type, (event) => {
+      if (event.target === preCapture?.media) clearPreCapture();
+      schedule();
+    }, true);
+    listen(document2, "visibilitychange", () => {
+      if (document2.hidden) clearPreCapture();
+      schedule();
+    });
+    for (const type of ["play", "seeked", "durationchange", "fullscreenchange"]) listen(document2, type, schedule, true);
     const observer = window2.MutationObserver ? new window2.MutationObserver(schedule) : null;
     let observerStarted = false;
     function observeRoot() {
@@ -691,7 +790,7 @@
       if (typeof original !== "function") continue;
       const wrapped = function(...args) {
         const result = original.apply(this, args);
-        schedule();
+        scheduleNavigation();
         return result;
       };
       try {
@@ -714,6 +813,7 @@
   var FORMAT = "caption-study-backup";
   var MAX_NOTES = 5e3;
   var MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  var MAX_CONTEXT_BYTES = 2 * 1024 * 1024;
   var MAX_BACKUP_BYTES = 100 * 1024 * 1024;
   var IMAGE_TYPES = /* @__PURE__ */ new Set(["image/jpeg", "image/png", "image/webp"]);
   var REVIEW_STATES = /* @__PURE__ */ new Set(["new", "learning", "mastered"]);
@@ -780,14 +880,45 @@
       sourceId: text(value.sourceId, "", 500, "来源 ID")
     };
   }
-  function imageSize(url) {
+  function imageSize(url, maxBytes = MAX_IMAGE_BYTES) {
+    const limitMessage = `单张截图不能超过 ${maxBytes / 1024 / 1024} MiB`;
     if (typeof url !== "string") fail("截图必须是图片 data URL");
-    if (url.length > MAX_IMAGE_BYTES * 4 / 3 + 100) fail("单张截图不能超过 10 MiB");
+    if (url.length > maxBytes * 4 / 3 + 100) fail(limitMessage);
     const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]*={0,2})$/.exec(url);
     if (!match || !match[2] || match[2].length % 4 !== 0) fail("截图只支持 JPEG、PNG 或 WebP 的 base64 data URL");
     const bytes = match[2].length / 4 * 3 - (match[2].endsWith("==") ? 2 : match[2].endsWith("=") ? 1 : 0);
-    if (bytes > MAX_IMAGE_BYTES) fail("单张截图不能超过 10 MiB");
+    if (bytes > maxBytes) fail(limitMessage);
     return bytes;
+  }
+  function imageFields(input, maxBytes = MAX_IMAGE_BYTES) {
+    if (input.imageBlob != null) {
+      if (!(input.imageBlob instanceof Blob) || !IMAGE_TYPES.has(input.imageBlob.type) || input.imageBlob.size === 0) {
+        fail("截图 Blob 必须是 JPEG、PNG 或 WebP 图片");
+      }
+      if (input.imageBlob.size > maxBytes) fail(`单张截图不能超过 ${maxBytes / 1024 / 1024} MiB`);
+      return { imageBlob: input.imageBlob };
+    }
+    if (input.imageUrl == null || input.imageUrl === "") return null;
+    imageSize(input.imageUrl, maxBytes);
+    return { imageUrl: input.imageUrl };
+  }
+  function normalizeMaskRect(rect) {
+    if (rect === void 0) return void 0;
+    if (!rect || typeof rect !== "object" || Array.isArray(rect)) fail("遮罩位置格式无效");
+    return Object.fromEntries(["left", "top", "width", "height"].map((key) => {
+      if (!Object.hasOwn(rect, key)) fail("遮罩位置必须包含左边距、上边距、宽度和高度");
+      return [key, number(rect[key] ?? null, void 0, "遮罩位置", 100)];
+    }));
+  }
+  function normalizeContextFrames(frames) {
+    if (frames === void 0) return [];
+    if (!Array.isArray(frames) || frames.length > 2) fail("前序画面最多保留 2 张");
+    return Array.from(frames, (frame) => {
+      if (!frame || !Number.isFinite(frame.offsetSec) || frame.offsetSec >= 0) fail("前序画面时间偏移无效");
+      const image = imageFields(frame, MAX_CONTEXT_BYTES);
+      if (!image) fail("前序画面缺少图片");
+      return { offsetSec: frame.offsetSec, ...image };
+    });
   }
   function splitNote(input, { legacy = false, seriesId } = {}) {
     if (!input || typeof input !== "object" || Array.isArray(input)) fail("卡片格式无效");
@@ -806,15 +937,12 @@
       return text(tag, "", 100, "标签").trim();
     }).filter(Boolean))];
     const interval = input.interval === void 0 || input.interval === null ? 0 : number(input.interval, 0, "复习间隔", 36500);
-    let media = null;
-    if (input.imageBlob !== void 0 && input.imageBlob !== null) {
-      if (!(input.imageBlob instanceof Blob) || !IMAGE_TYPES.has(input.imageBlob.type) || input.imageBlob.size === 0) fail("截图 Blob 必须是 JPEG、PNG 或 WebP 图片");
-      if (input.imageBlob.size > MAX_IMAGE_BYTES) fail("单张截图不能超过 10 MiB");
-      media = { id, imageBlob: input.imageBlob };
-    } else if (input.imageUrl !== void 0 && input.imageUrl !== null && input.imageUrl !== "") {
-      imageSize(input.imageUrl);
-      media = { id, imageUrl: input.imageUrl };
-    }
+    const image = imageFields(input);
+    const contextFrames = normalizeContextFrames(input.contextFrames);
+    const maskRect = normalizeMaskRect(input.maskRect);
+    const captionText = text(input.captionText, "", 500, "软字幕");
+    const media = image || contextFrames.length ? { id, ...image } : null;
+    if (contextFrames.length) media.contextFrames = contextFrames;
     const note = {
       id,
       seriesId: sid,
@@ -833,8 +961,10 @@
       lastReviewedAt: optionalTime(input.lastReviewedAt, "最近复习时间"),
       createdAt,
       updatedAt: number(input.updatedAt, createdAt, "修改时间"),
-      hasImage: Boolean(media)
+      hasImage: Boolean(image)
     };
+    if (maskRect) note.maskRect = maskRect;
+    if (input.captionText !== void 0) note.captionText = captionText;
     return { note, media };
   }
   function storageError(error, fallback) {
@@ -864,6 +994,20 @@
     for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
     return `data:${blob.type};base64,${btoa(binary)}`;
   }
+  async function serializeImage({ imageBlob, ...fields }) {
+    if (imageBlob) fields.imageUrl = await blobToDataURL(imageBlob);
+    return fields;
+  }
+  async function serializeNote({ hasImage, contextFrames, ...entry }) {
+    const note = await serializeImage(entry);
+    if (contextFrames?.length) note.contextFrames = await Promise.all(contextFrames.map(serializeImage));
+    note.timestampUrl = timestampUrl(note);
+    return note;
+  }
+  function needsSceneSync(note, receipt) {
+    const previous = receipt?.updatedAt ?? receipt?.syncedAt ?? note.createdAt;
+    return !receipt || Boolean(note.userNote?.trim()) && note.updatedAt > previous;
+  }
   function validateBackup(data) {
     if (!data || data.format !== FORMAT || data.schemaVersion !== 1 || !Array.isArray(data.notes)) fail("备份格式或版本不受支持");
     if (data.notes.length > MAX_NOTES) fail("单次导入不能超过 5000 张卡片");
@@ -881,12 +1025,17 @@
         if (typeof input[key] !== "number") fail(`备份卡片的 ${key} 字段必须是数字`);
       }
       if (!input.source || typeof input.source !== "object" || Array.isArray(input.source)) fail("备份卡片的视频来源格式无效");
-      if (input?.imageBlob !== void 0) fail("JSON 备份必须使用图片 data URL，不能使用 Blob");
       const entry = splitNote(input);
+      const images = [entry.media, ...entry.media?.contextFrames ?? []].filter(Boolean);
+      if (input.imageBlob !== void 0 || images.some((image) => image.imageBlob !== void 0)) {
+        fail("JSON 备份必须使用图片 data URL，不能使用 Blob");
+      }
       if (ids.has(entry.note.id)) fail(`备份包含重复卡片 ID：${entry.note.id}`);
       ids.add(entry.note.id);
       totalBytes += JSON.stringify(entry.note).length * 2;
-      if (entry.media) totalBytes += imageSize(entry.media.imageUrl);
+      for (const image of images) {
+        if (image.imageUrl) totalBytes += imageSize(image.imageUrl);
+      }
       if (totalBytes > MAX_BACKUP_BYTES) fail("单次导入的数据不能超过 100 MiB");
       return entry;
     });
@@ -1145,7 +1294,13 @@
           try {
             const { id: ignored, ...oldImage } = image.result || {};
             const replacingImage = Object.hasOwn(patch, "imageBlob") || Object.hasOwn(patch, "imageUrl");
-            const entry = splitNote({ ...request.result, ...replacingImage ? {} : oldImage, ...patch, id, updatedAt: Date.now() });
+            if (replacingImage) {
+              delete oldImage.imageBlob;
+              delete oldImage.imageUrl;
+            }
+            const previous = request.result;
+            const updatedAt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(Date.now(), previous.updatedAt + 1));
+            const entry = splitNote({ ...previous, ...oldImage, ...patch, id, updatedAt });
             notes.put(entry.note);
             if (entry.media) media.put(entry.media);
             else media.delete(id);
@@ -1234,18 +1389,40 @@
         request.onsuccess = () => set(request.result?.value === true ? true : request.result);
       });
     }
+    async function listPendingSync(scope) {
+      await ready();
+      return transaction(["notes", "meta"], "readonly", (tx, set) => {
+        const pending = [];
+        set(pending);
+        const meta = tx.objectStore("meta");
+        const request = tx.objectStore("notes").index("by_created").openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return;
+          const receipt = meta.get(`scene-sync:${scope}:${cursor.primaryKey}`);
+          receipt.onsuccess = () => {
+            if (needsSceneSync(cursor.value, receipt.result)) pending.push(cursor.primaryKey);
+            cursor.continue();
+          };
+        };
+      });
+    }
     async function markSynced(scope, id, updatedAt) {
       await ready();
       return transaction(["meta"], "readwrite", (tx) => {
-        tx.objectStore("meta").put({ key: `scene-sync:${scope}:${id}`, updatedAt });
+        const meta = tx.objectStore("meta");
+        const key = `scene-sync:${scope}:${id}`;
+        const request = meta.get(key);
+        request.onsuccess = () => {
+          const previous = request.result?.updatedAt ?? request.result?.syncedAt;
+          if (previous === void 0 || updatedAt >= previous) meta.put({ key, updatedAt });
+        };
       });
     }
     async function syncNote(id) {
       const entry = await get(id);
       if (!entry) return null;
-      const { imageBlob, hasImage, ...note } = entry;
-      if (imageBlob) note.imageUrl = await blobToDataURL(imageBlob);
-      return note;
+      return serializeNote(entry);
     }
     async function exportBackup({ seriesId = null, sourceId = null, query = "", includeImages = true } = {}) {
       const matches = filterNotes(seriesId, sourceId, query);
@@ -1278,12 +1455,7 @@
         };
       });
       const notes = [];
-      for (const entry of entries) {
-        const { imageBlob, hasImage, ...note } = entry;
-        if (imageBlob) note.imageUrl = await blobToDataURL(imageBlob);
-        note.timestampUrl = timestampUrl(note);
-        notes.push(note);
-      }
+      for (const entry of entries) notes.push(await serializeNote(entry));
       return { format: FORMAT, schemaVersion: 1, exportedAt: (/* @__PURE__ */ new Date()).toISOString(), notes };
     }
     async function previewImport(data) {
@@ -1343,6 +1515,7 @@
       importBackup,
       close,
       getSyncReceipt,
+      listPendingSync,
       markSynced,
       syncNote
     };
@@ -1567,6 +1740,7 @@
   }
 
   // src/config.js
+  var DEFAULT_SYNC_BASE = "http://localhost:8082";
   var SYNC_KEY = "bili_caption_study_scene_sync";
   var LEGACY_KEY2 = "bili_caption_mask_v200_cfg";
   var GLOBAL_KEY = "bili_caption_mask_v240_global";
@@ -1779,7 +1953,7 @@
       checkOpen();
       const stored = useGM && read(SYNC_KEY);
       return {
-        base: stored?.base || "http://127.0.0.1:8765",
+        base: stored?.base || DEFAULT_SYNC_BASE,
         token: stored?.token || "",
         auto: stored?.auto === true
       };
@@ -1990,9 +2164,20 @@
     }
     return "<!doctype html>\n" + output.documentElement.outerHTML;
   }
-  function createNotebook({ repo, player, notify = () => {
-  }, version = "3.1.1", onChange = () => {
-  }, onHelp, onSettings, onSync }) {
+  function createNotebook({
+    repo,
+    player,
+    notify = () => {
+    },
+    version = "3.2.0",
+    onChange = () => {
+    },
+    onOpen,
+    onHelp,
+    onSettings,
+    onSync,
+    syncControls
+  }) {
     let opened = false;
     let disposed = false;
     let offset = 0;
@@ -2042,6 +2227,7 @@
     utilities.append(closeButton);
     heading.append(title, utilities);
     header.append(heading, subtitle, headerActions);
+    if (syncControls) headerActions.append(syncControls);
     const scroll = node("div", "bcm-notebook-scroll");
     const filters = node("section", "bcm-filters");
     filters.setAttribute("aria-label", "筛选记录");
@@ -2189,6 +2375,7 @@
               draft.patch = {};
             }
           }
+          signalChange();
           return true;
         } catch (error) {
           draft.error = error;
@@ -2522,6 +2709,7 @@
       element.hidden = false;
       element.inert = false;
       element.focus({ preventScroll: true });
+      onOpen?.();
       await refresh();
     }
     function close() {
@@ -2563,7 +2751,7 @@
   function normalizeSyncBase(raw) {
     const value = String(raw).trim().toLowerCase();
     if (!/^http:\/\/(?:127\.0\.0\.1|localhost)(?::[0-9]+)?\/?$/.test(value)) {
-      throw new Error("请输入本机 HTTP 地址，例如 http://127.0.0.1:8765");
+      throw new Error(`请输入本机 HTTP 地址，例如 ${DEFAULT_SYNC_BASE}`);
     }
     try {
       return new URL(value).origin;
@@ -2573,14 +2761,20 @@
   }
   function createSync({ repo, read, request }) {
     let pending = Promise.resolve();
+    let catchingUp = null;
+    let catchUpRequested = false;
     function pairing(draft = read()) {
-      if (typeof request !== "function") throw new Error("脚本管理器未提供本机连接接口");
       const token = draft?.token?.trim();
       if (!token) throw new Error("请在设置中填写配对码，或使用 JSON 备份");
       if (!/^[\w-]{1,128}$/.test(token)) throw new Error("配对码格式无效");
-      return { base: normalizeSyncBase(draft.base), token };
+      return { base: normalizeSyncBase(draft.base), token, auto: draft.auto === true };
+    }
+    async function pairingScope({ base, token }) {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(base + "\n" + token));
+      return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
     }
     function send({ base, token }, endpoint, notes) {
+      if (typeof request !== "function") throw new Error("脚本管理器未提供本机连接接口");
       const url = base + "/api/captures/scenes/" + endpoint;
       const headers = { "X-Scene-Sync-Token": token };
       if (notes) headers["Content-Type"] = "application/json";
@@ -2590,7 +2784,7 @@
           method: notes ? "POST" : "GET",
           url,
           headers,
-          timeout: 8e3,
+          timeout: endpoint === "ping" ? 2e3 : 8e3,
           redirect: "error",
           anonymous: true,
           data: notes ? JSON.stringify({ notes }) : void 0,
@@ -2606,10 +2800,14 @@
               reject(new Error("配对码无效，请重新配对"));
               return;
             }
+            if (response.status !== 200) {
+              const error = new Error("桌面端拒绝了此请求");
+              error.status = response.status;
+              reject(error);
+              return;
+            }
             try {
-              const result = JSON.parse(response.responseText);
-              if (response.status !== 200) throw new Error("桌面端拒绝了此请求");
-              resolve(result);
+              resolve(JSON.parse(response.responseText));
             } catch (error) {
               reject(new Error("本机连接返回了意外响应", { cause: error }));
             }
@@ -2617,60 +2815,100 @@
         });
       });
     }
-    async function ping(draft) {
-      const result = await send(pairing(draft), "ping");
+    async function probe(options) {
+      const result = await send(options, "ping");
       if (result?.ok !== true) throw new Error("本机连接返回了意外响应");
     }
-    function push(ids) {
-      const run = pending.then(async () => {
-        const options = pairing();
-        const digest = await crypto.subtle.digest(
-          "SHA-256",
-          new TextEncoder().encode(options.base + "\n" + options.token)
-        );
-        const scope = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-        const counts = { imported: 0, updated: 0, skipped: 0 };
-        for (const id of new Set(ids)) {
-          const receipt = await repo.getSyncReceipt(scope, id);
-          if (receipt) {
-            const current = await repo.get(id);
-            if (!current) continue;
-            const previous = receipt.updatedAt ?? receipt.syncedAt ?? current.createdAt;
-            if (!current.userNote?.trim() || current.updatedAt <= previous) {
-              counts.skipped++;
-              continue;
-            }
-          }
-          const note = await repo.syncNote(id);
-          if (!note) continue;
-          const result = await send(options, "inbox", [note]);
-          if (result?.imported === 1 && result.duplicates === 0) counts.imported++;
-          else if (result?.imported === 0 && result.updated === 1 && result.duplicates === 0) counts.updated++;
-          else if (result?.imported === 0 && result.duplicates === 1) {
-            if (receipt && result.updated === void 0) {
-              throw new Error("请更新桌面学习器后重试补同步备注");
-            }
-            counts.skipped++;
-          } else throw new Error("桌面端未确认收到记录");
-          await repo.markSynced(scope, id, note.updatedAt);
-        }
-        return counts;
-      });
+    function enqueue(task) {
+      const run = pending.then(task);
       pending = run.catch(() => {
       });
       return run;
     }
-    return { ping, push };
+    async function deliver(options, scope, ids, automatic = false) {
+      const counts = { imported: 0, updated: 0, skipped: 0 };
+      for (const id of new Set(ids)) {
+        const receipt = await repo.getSyncReceipt(scope, id);
+        if (receipt) {
+          const current = await repo.get(id);
+          if (!current) continue;
+          if (!needsSceneSync(current, receipt)) {
+            counts.skipped++;
+            continue;
+          }
+        }
+        const note = await repo.syncNote(id);
+        if (!note) continue;
+        const currentPairing = pairing();
+        if (currentPairing.base !== options.base || currentPairing.token !== options.token) {
+          throw new Error("配对设置已变更，请重试");
+        }
+        if (automatic && !currentPairing.auto) return counts;
+        let result;
+        try {
+          result = await send(options, "inbox", [note]);
+        } catch (error) {
+          if (automatic && [413, 422].includes(error.status)) continue;
+          throw error;
+        }
+        if (result?.imported === 1 && result.duplicates === 0) counts.imported++;
+        else if (result?.imported === 0 && result.updated === 1 && result.duplicates === 0) counts.updated++;
+        else if (result?.imported === 0 && result.duplicates === 1) {
+          if (receipt && result.updated === void 0) {
+            if (automatic) continue;
+            throw new Error("请更新桌面学习器后重试补同步备注");
+          }
+          counts.skipped++;
+        } else throw new Error("桌面端未确认收到记录");
+        await repo.markSynced(scope, id, note.updatedAt);
+      }
+      return counts;
+    }
+    function push(ids) {
+      return enqueue(async () => {
+        const options = pairing();
+        return deliver(options, await pairingScope(options), ids);
+      });
+    }
+    function syncPending() {
+      catchUpRequested = true;
+      catchingUp ??= enqueue(async () => {
+        do {
+          catchUpRequested = false;
+          try {
+            const options = pairing();
+            if (!options.auto) return;
+            const scope = await pairingScope(options);
+            const ids = await repo.listPendingSync(scope);
+            if (!ids.length) continue;
+            await probe(options);
+            await deliver(options, scope, ids, true);
+          } catch {
+            break;
+          }
+        } while (catchUpRequested);
+      }).finally(() => {
+        catchingUp = null;
+      });
+      return catchingUp;
+    }
+    async function status() {
+      if (!read()?.token) return null;
+      const options = pairing();
+      const ids = await repo.listPendingSync(await pairingScope(options));
+      return { href: options.base + "/bridge?tab=scenes", pending: ids.length };
+    }
+    return { ping: async (draft) => probe(pairing(draft)), push, syncPending, status };
   }
 
   // src/app.css
-  var app_default = '.bcm-root, .bcm-theme {\n  --bcm-bg: #ffffff;\n  --bcm-subtle: #f7f8fa;\n  --bcm-hover: #f0f2f5;\n  --bcm-line: #e5e7eb;\n  --bcm-line-strong: #d1d5db;\n  --bcm-text: #111827;\n  --bcm-muted: #6b7280;\n  --bcm-primary: #18181b;\n  --bcm-primary-hover: #27272a;\n  --bcm-primary-ink: #ffffff;\n  --bcm-focus: #2563eb;\n  --bcm-danger: #b91c1c;\n  --bcm-danger-bg: #fef2f2;\n  --bcm-shadow: 0 12px 32px rgb(15 23 42 / 10%), 0 2px 6px rgb(15 23 42 / 5%);\n  --bcm-dock-right: 176px;\n  color-scheme: light;\n}\n\n.bcm-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  pointer-events: none;\n  color: var(--bcm-text);\n  font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n  text-align: start;\n}\n\n.bcm-root [hidden], .bcm-dock[hidden], .bcm-mask[hidden] { display: none !important; }\n.bcm-root *, .bcm-dock, .bcm-dock *, .bcm-mask * { box-sizing: border-box; }\n.bcm-root :focus-visible, .bcm-theme :focus-visible { outline: 2px solid var(--bcm-focus); outline-offset: 2px; }\n.bcm-root button, .bcm-root input, .bcm-root select, .bcm-root textarea, .bcm-theme button { font: inherit; }\n.bcm-root ::selection { background: #dbeafe; color: var(--bcm-text); }\n.bcm-root button:disabled { opacity: .55; cursor: default; }\n.bcm-root .bcm-notebook { z-index: 10; }\n.bcm-root .bcm-panel { z-index: 20; }\n.bcm-root .bcm-notification { z-index: 30; }\n\n.bcm-mask {\n  position: absolute !important;\n  z-index: 25 !important;\n  box-sizing: border-box !important;\n  user-select: none;\n  touch-action: none;\n  cursor: pointer;\n  pointer-events: auto;\n  background: transparent;\n  backdrop-filter: blur(var(--bcm-blur, 14px));\n  -webkit-backdrop-filter: blur(var(--bcm-blur, 14px));\n  mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  mask-composite: intersect;\n  -webkit-mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  -webkit-mask-composite: source-in;\n}\n\n.bcm-mask.bcm-solid { background: var(--bcm-primary); backdrop-filter: none; -webkit-backdrop-filter: none; }\n.bcm-mask:not(.bcm-edit):not(.bcm-wheeling):hover, .bcm-mask.bcm-peek:not(.bcm-edit):not(.bcm-wheeling) {\n  background: transparent;\n  backdrop-filter: none;\n  -webkit-backdrop-filter: none;\n  mask-image: none;\n  -webkit-mask-image: none;\n}\n\n.bcm-mask.bcm-edit, .bcm-mask.bcm-wheeling {\n  mask-image: none;\n  -webkit-mask-image: none;\n  outline: 1.5px solid var(--bcm-focus);\n  background: rgb(255 255 255 / 18%);\n  backdrop-filter: blur(3px);\n  cursor: move;\n}\n\n.bcm-mask .bcm-mask-tools {\n  position: absolute;\n  bottom: calc(100% + 8px);\n  right: 0;\n  display: none;\n  align-items: center;\n  gap: 8px;\n  width: max-content;\n  padding: 4px 6px 4px 10px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 8px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n}\n\n.bcm-mask.bcm-edit .bcm-mask-tools { display: flex; }\n.bcm-mask-tools button, .bcm-dock button {\n  appearance: none;\n  margin: 0;\n  min-height: 30px;\n  padding: 5px 8px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: inherit;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.bcm-mask-tools button { background: var(--bcm-subtle); }\n.bcm-dock button:hover, .bcm-mask-tools button:hover, .bcm-dock button[aria-pressed="true"] { background: var(--bcm-hover); }\n.bcm-handle {\n  display: none;\n  position: absolute;\n  width: 12px;\n  height: 12px;\n  background: var(--bcm-bg);\n  border: 1px solid var(--bcm-primary);\n  border-radius: 4px;\n}\n.bcm-edit .bcm-handle { display: block; }\n.bcm-handle[data-handle="n"] { top: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="s"] { bottom: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="e"] { right: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="w"] { left: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="nw"] { top: -6px; left: -6px; cursor: nwse-resize; }\n.bcm-handle[data-handle="ne"] { top: -6px; right: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="sw"] { bottom: -6px; left: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="se"] { bottom: -6px; right: -6px; cursor: nwse-resize; }\n\n.bcm-dock {\n  position: absolute;\n  top: 12px;\n  right: var(--bcm-dock-right, 176px);\n  z-index: 100;\n  display: flex;\n  flex-wrap: nowrap;\n  align-items: center;\n  gap: 2px;\n  max-width: calc(100% - 24px);\n  padding: 4px 6px;\n  border: 1px solid rgb(15 23 42 / 8%);\n  border-radius: 10px;\n  background: rgb(255 255 255 / 92%);\n  color: var(--bcm-primary);\n  backdrop-filter: blur(12px);\n  box-shadow: 0 4px 14px rgb(15 23 42 / 10%);\n  font: 12px/1.4 system-ui, "Microsoft YaHei", sans-serif;\n  font-variant-numeric: tabular-nums;\n  transition: opacity .2s ease;\n  pointer-events: auto;\n}\n.bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }\n.bcm-dock .bcm-version-button { color: var(--bcm-muted); }\n\n.bcm-notification {\n  position: absolute;\n  top: 16px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: min(620px, var(--bcm-toast-max-width, calc(100% - 32px)));\n  padding: 8px 14px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 20px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  overflow-wrap: anywhere;\n  pointer-events: none;\n}\n.bcm-notification[data-kind="success"] { font-size: 13px; font-variant-numeric: tabular-nums; }\n.bcm-notification[data-kind="error"] { color: var(--bcm-danger); }\n\n.bcm-panel {\n  position: absolute;\n  top: 14px;\n  right: 14px;\n  width: min(414px, calc(100% - 28px));\n  max-height: calc(100% - 28px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 22px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 14px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  pointer-events: auto;\n}\n.bcm-panel h2 { margin: 0 0 8px; font-size: 21px; font-weight: 700; }\n.bcm-panel p { margin: 8px 0 16px; color: var(--bcm-muted); }\n.bcm-panel form > label {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 142px);\n  align-items: center;\n  gap: 8px;\n  margin: 10px 0;\n}\n.bcm-panel input, .bcm-panel select {\n  width: 100%;\n  min-width: 0;\n  min-height: 36px;\n  margin: 0;\n  padding: 6px 8px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n}\n.bcm-panel button {\n  min-height: 34px;\n  margin: 0;\n  padding: 6px 11px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  cursor: pointer;\n}\n.bcm-panel button:hover { background: var(--bcm-hover); }\n.bcm-panel .bcm-primary {\n  border-color: var(--bcm-primary);\n  background: var(--bcm-primary);\n  color: var(--bcm-primary-ink);\n}\n.bcm-panel .bcm-primary:hover { background: var(--bcm-primary-hover); }\n.bcm-panel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }\n\n.bcm-shortcut-section {\n  min-width: 0;\n  margin: 20px 0 0;\n  padding: 12px 0 0;\n  border: 0;\n  border-top: 1px solid var(--bcm-line);\n}\n.bcm-shortcut-section legend { padding: 0 8px 0 0; font-size: 15px; font-weight: 650; }\n.bcm-shortcut-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }\n.bcm-panel .bcm-shortcut-hint { margin: 0; font-size: 12px; }\n.bcm-panel .bcm-shortcut-reset, .bcm-panel .bcm-shortcut-clear { padding-inline: 8px; font-size: 12px; }\n.bcm-shortcut-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 176px);\n  align-items: center;\n  gap: 8px;\n  margin: 8px 0;\n}\n.bcm-shortcut-label { font-size: 13px; overflow-wrap: anywhere; }\n.bcm-shortcut-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; }\n.bcm-panel .bcm-shortcut-input, .bcm-panel kbd {\n  background: var(--bcm-subtle);\n  font: 12px/1.5 ui-monospace, Consolas, "Microsoft YaHei", monospace;\n  text-align: center;\n}\n.bcm-panel .bcm-shortcut-input { cursor: pointer; }\n.bcm-panel .bcm-shortcut-input[data-recording="true"] { border-color: var(--bcm-focus); background: var(--bcm-bg); }\n.bcm-panel kbd { display: inline-block; padding: 2px 6px; border: 1px solid var(--bcm-line); border-radius: 4px; }\n.bcm-panel dl {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);\n  align-items: baseline;\n  gap: 10px 8px;\n  margin: 12px 0 16px;\n  padding: 12px 0;\n  border-block: 1px solid var(--bcm-line);\n}\n.bcm-panel dt { font-weight: 600; }\n.bcm-panel dd { margin: 0; color: var(--bcm-muted); }\n\n@media (max-width: 640px) {\n  .bcm-dock { top: 48px; right: 12px; flex-wrap: wrap; }\n}\n@media (max-width: 440px) {\n  .bcm-panel { padding: 16px; }\n  .bcm-shortcut-row { grid-template-columns: minmax(0, 1fr) minmax(0, 55%); }\n}\n@media (prefers-reduced-motion: reduce) { .bcm-dock { transition: none; } }\n';
+  var app_default = '.bcm-root, .bcm-theme {\n  --bcm-bg: #ffffff;\n  --bcm-subtle: #f7f8fa;\n  --bcm-hover: #f0f2f5;\n  --bcm-line: #e5e7eb;\n  --bcm-line-strong: #d1d5db;\n  --bcm-text: #111827;\n  --bcm-muted: #6b7280;\n  --bcm-primary: #18181b;\n  --bcm-primary-hover: #27272a;\n  --bcm-primary-ink: #ffffff;\n  --bcm-focus: #2563eb;\n  --bcm-danger: #b91c1c;\n  --bcm-danger-bg: #fef2f2;\n  --bcm-shadow: 0 12px 32px rgb(15 23 42 / 10%), 0 2px 6px rgb(15 23 42 / 5%);\n  --bcm-dock-right: 176px;\n  color-scheme: light;\n}\n\n.bcm-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  pointer-events: none;\n  color: var(--bcm-text);\n  font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n  text-align: start;\n}\n\n.bcm-root [hidden], .bcm-dock [hidden], .bcm-dock[hidden], .bcm-mask[hidden] { display: none !important; }\n.bcm-root *, .bcm-dock, .bcm-dock *, .bcm-mask * { box-sizing: border-box; }\n.bcm-root :focus-visible, .bcm-theme :focus-visible { outline: 2px solid var(--bcm-focus); outline-offset: 2px; }\n.bcm-root button, .bcm-root input, .bcm-root select, .bcm-root textarea, .bcm-theme button { font: inherit; }\n.bcm-root ::selection { background: #dbeafe; color: var(--bcm-text); }\n.bcm-root button:disabled { opacity: .55; cursor: default; }\n.bcm-root .bcm-notebook { z-index: 10; }\n.bcm-root .bcm-panel { z-index: 20; }\n.bcm-root .bcm-notification { z-index: 30; }\n\n.bcm-mask {\n  position: absolute !important;\n  z-index: 25 !important;\n  box-sizing: border-box !important;\n  user-select: none;\n  touch-action: none;\n  cursor: pointer;\n  pointer-events: auto;\n  background: transparent;\n  backdrop-filter: blur(var(--bcm-blur, 14px));\n  -webkit-backdrop-filter: blur(var(--bcm-blur, 14px));\n  mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  mask-composite: intersect;\n  -webkit-mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  -webkit-mask-composite: source-in;\n}\n\n.bcm-mask.bcm-solid { background: var(--bcm-primary); backdrop-filter: none; -webkit-backdrop-filter: none; }\n.bcm-mask:not(.bcm-edit):not(.bcm-wheeling):hover, .bcm-mask.bcm-peek:not(.bcm-edit):not(.bcm-wheeling) {\n  background: transparent;\n  backdrop-filter: none;\n  -webkit-backdrop-filter: none;\n  mask-image: none;\n  -webkit-mask-image: none;\n}\n\n.bcm-mask.bcm-edit, .bcm-mask.bcm-wheeling {\n  mask-image: none;\n  -webkit-mask-image: none;\n  outline: 1.5px solid var(--bcm-focus);\n  background: rgb(255 255 255 / 18%);\n  backdrop-filter: blur(3px);\n  cursor: move;\n}\n\n.bcm-mask .bcm-mask-tools {\n  position: absolute;\n  bottom: calc(100% + 8px);\n  right: 0;\n  display: none;\n  align-items: center;\n  gap: 8px;\n  width: max-content;\n  padding: 4px 6px 4px 10px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 8px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n}\n\n.bcm-mask.bcm-edit .bcm-mask-tools { display: flex; }\n.bcm-mask-tools button, .bcm-dock button {\n  appearance: none;\n  margin: 0;\n  min-height: 30px;\n  padding: 5px 8px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: inherit;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.bcm-mask-tools button { background: var(--bcm-subtle); }\n.bcm-dock button:hover, .bcm-mask-tools button:hover, .bcm-dock button[aria-pressed="true"] { background: var(--bcm-hover); }\n.bcm-handle {\n  display: none;\n  position: absolute;\n  width: 12px;\n  height: 12px;\n  background: var(--bcm-bg);\n  border: 1px solid var(--bcm-primary);\n  border-radius: 4px;\n}\n.bcm-edit .bcm-handle { display: block; }\n.bcm-handle[data-handle="n"] { top: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="s"] { bottom: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="e"] { right: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="w"] { left: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="nw"] { top: -6px; left: -6px; cursor: nwse-resize; }\n.bcm-handle[data-handle="ne"] { top: -6px; right: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="sw"] { bottom: -6px; left: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="se"] { bottom: -6px; right: -6px; cursor: nwse-resize; }\n\n.bcm-dock {\n  position: absolute;\n  top: 12px;\n  right: var(--bcm-dock-right, 176px);\n  z-index: 100;\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 2px;\n  max-width: calc(100% - 24px);\n  padding: 4px 6px;\n  border: 1px solid rgb(15 23 42 / 8%);\n  border-radius: 10px;\n  background: rgb(255 255 255 / 92%);\n  color: var(--bcm-primary);\n  backdrop-filter: blur(12px);\n  box-shadow: 0 4px 14px rgb(15 23 42 / 10%);\n  font: 12px/1.4 system-ui, "Microsoft YaHei", sans-serif;\n  font-variant-numeric: tabular-nums;\n  transition: opacity .2s ease;\n  pointer-events: auto;\n}\n.bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }\n.bcm-dock .bcm-version-button { color: var(--bcm-muted); }\n.bcm-sync-controls {\n  display: inline-flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 4px 8px;\n  font-size: 12px;\n}\n.bcm-dock .bcm-sync-controls { padding-inline: 6px 2px; }\n.bcm-sync-badge {\n  padding: 2px 6px;\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  color: var(--bcm-muted);\n  white-space: nowrap;\n}\n.bcm-sync-link { color: var(--bcm-text); text-decoration: underline; text-underline-offset: 2px; }\n\n.bcm-notification {\n  position: absolute;\n  top: 16px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: min(620px, var(--bcm-toast-max-width, calc(100% - 32px)));\n  padding: 8px 14px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 20px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  overflow-wrap: anywhere;\n  pointer-events: none;\n}\n.bcm-notification[data-kind="success"] { font-size: 13px; font-variant-numeric: tabular-nums; }\n.bcm-notification[data-kind="error"] { color: var(--bcm-danger); }\n\n.bcm-panel {\n  position: absolute;\n  top: 14px;\n  right: 14px;\n  width: min(414px, calc(100% - 28px));\n  max-height: calc(100% - 28px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 22px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 14px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  pointer-events: auto;\n}\n.bcm-panel h2 { margin: 0 0 8px; font-size: 21px; font-weight: 700; }\n.bcm-panel p { margin: 8px 0 16px; color: var(--bcm-muted); }\n.bcm-panel form > label {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 142px);\n  align-items: center;\n  gap: 8px;\n  margin: 10px 0;\n}\n.bcm-panel input, .bcm-panel select {\n  width: 100%;\n  min-width: 0;\n  min-height: 36px;\n  margin: 0;\n  padding: 6px 8px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n}\n.bcm-panel button {\n  min-height: 34px;\n  margin: 0;\n  padding: 6px 11px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  cursor: pointer;\n}\n.bcm-panel button:hover { background: var(--bcm-hover); }\n.bcm-panel .bcm-primary {\n  border-color: var(--bcm-primary);\n  background: var(--bcm-primary);\n  color: var(--bcm-primary-ink);\n}\n.bcm-panel .bcm-primary:hover { background: var(--bcm-primary-hover); }\n.bcm-panel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }\n\n.bcm-shortcut-section {\n  min-width: 0;\n  margin: 20px 0 0;\n  padding: 12px 0 0;\n  border: 0;\n  border-top: 1px solid var(--bcm-line);\n}\n.bcm-shortcut-section legend { padding: 0 8px 0 0; font-size: 15px; font-weight: 650; }\n.bcm-shortcut-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }\n.bcm-panel .bcm-shortcut-hint { margin: 0; font-size: 12px; }\n.bcm-panel .bcm-shortcut-reset, .bcm-panel .bcm-shortcut-clear { padding-inline: 8px; font-size: 12px; }\n.bcm-shortcut-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 176px);\n  align-items: center;\n  gap: 8px;\n  margin: 8px 0;\n}\n.bcm-shortcut-label { font-size: 13px; overflow-wrap: anywhere; }\n.bcm-shortcut-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; }\n.bcm-panel .bcm-shortcut-input, .bcm-panel kbd {\n  background: var(--bcm-subtle);\n  font: 12px/1.5 ui-monospace, Consolas, "Microsoft YaHei", monospace;\n  text-align: center;\n}\n.bcm-panel .bcm-shortcut-input { cursor: pointer; }\n.bcm-panel .bcm-shortcut-input[data-recording="true"] { border-color: var(--bcm-focus); background: var(--bcm-bg); }\n.bcm-panel kbd { display: inline-block; padding: 2px 6px; border: 1px solid var(--bcm-line); border-radius: 4px; }\n.bcm-panel dl {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);\n  align-items: baseline;\n  gap: 10px 8px;\n  margin: 12px 0 16px;\n  padding: 12px 0;\n  border-block: 1px solid var(--bcm-line);\n}\n.bcm-panel dt { font-weight: 600; }\n.bcm-panel dd { margin: 0; color: var(--bcm-muted); }\n\n@media (max-width: 640px) {\n  .bcm-dock { top: 48px; right: 12px; flex-wrap: wrap; }\n}\n@media (max-width: 440px) {\n  .bcm-panel { padding: 16px; }\n  .bcm-shortcut-row { grid-template-columns: minmax(0, 1fr) minmax(0, 55%); }\n}\n@media (prefers-reduced-motion: reduce) { .bcm-dock { transition: none; } }\n';
 
   // src/notebook.css
   var notebook_default = ".bcm-notebook {\n  position: absolute;\n  inset-block: 0;\n  inset-inline-end: 0;\n  display: flex;\n  flex-direction: column;\n  box-sizing: border-box;\n  width: min(432px, 100%);\n  overflow: hidden;\n  border-inline-start: 1px solid var(--bcm-line);\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: -12px 0 32px rgb(15 23 42 / 10%);\n  pointer-events: auto;\n}\n.bcm-notebook:focus { outline: none; }\n.bcm-notebook h2, .bcm-notebook h3, .bcm-notebook p { margin: 0; padding: 0; }\n.bcm-notebook-header {\n  flex: none;\n  padding: 18px 18px 16px;\n  border-block-end: 1px solid var(--bcm-line);\n  background: var(--bcm-bg);\n}\n.bcm-heading-row, .bcm-header-tools, .bcm-toolbar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.bcm-notebook .bcm-notebook-title {\n  margin-inline-end: auto;\n  font-size: 21px;\n  line-height: 1.3;\n  font-weight: 700;\n}\n.bcm-notebook .bcm-subtitle { margin-block: 4px 14px; color: var(--bcm-muted); }\n.bcm-notebook .bcm-button {\n  appearance: none;\n  min-height: 34px;\n  max-width: 100%;\n  margin: 0;\n  padding: 6px 8px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  font-size: 13px;\n  line-height: 1.35;\n  text-align: center;\n  overflow-wrap: anywhere;\n  cursor: pointer;\n  touch-action: manipulation;\n}\n.bcm-notebook .bcm-button:hover:not(:disabled) { background: var(--bcm-hover); }\n.bcm-notebook .bcm-button-primary {\n  border-color: var(--bcm-primary);\n  background: var(--bcm-primary);\n  color: var(--bcm-primary-ink);\n  font-weight: 600;\n}\n.bcm-notebook .bcm-button-primary:hover:not(:disabled) { background: var(--bcm-primary-hover); }\n.bcm-notebook .bcm-button-quiet { background: transparent; border-color: transparent; }\n.bcm-notebook .bcm-delete { color: var(--bcm-muted); }\n.bcm-notebook .bcm-delete:hover:not(:disabled) { color: var(--bcm-danger); background: var(--bcm-danger-bg); }\n\n.bcm-notebook-scroll {\n  flex: 1;\n  min-height: 0;\n  overflow: auto;\n  overscroll-behavior: contain;\n  scrollbar-color: var(--bcm-line-strong) var(--bcm-bg);\n  scrollbar-width: thin;\n}\n.bcm-filters { display: grid; gap: 8px; padding: 16px 18px 12px; }\n.bcm-field { display: grid; gap: 6px; min-width: 0; }\n.bcm-label { color: var(--bcm-muted); font-size: 12px; line-height: 1.4; }\n.bcm-filter-row { display: grid; grid-template-columns: minmax(0, 132px) minmax(0, 1fr); gap: 8px; }\n.bcm-notebook .bcm-input, .bcm-notebook .bcm-select {\n  appearance: auto;\n  display: block;\n  width: 100%;\n  min-width: 0;\n  min-height: 38px;\n  margin: 0;\n  padding: 7px 9px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 7px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n}\n.bcm-notebook .bcm-input::placeholder { color: var(--bcm-muted); opacity: 1; }\n.bcm-notebook textarea.bcm-input { min-height: 66px; resize: vertical; overflow-wrap: anywhere; background: var(--bcm-subtle); }\n.bcm-notebook textarea.bcm-input:focus { background: var(--bcm-bg); }\n.bcm-result-summary, .bcm-page-label, .bcm-save-state {\n  color: var(--bcm-muted);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n}\n.bcm-notices, .bcm-undo, .bcm-import-preview {\n  margin: 0 18px 12px;\n  padding: 10px 12px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  overflow-wrap: anywhere;\n}\n.bcm-notices, .bcm-undo { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }\n.bcm-notices > span, .bcm-undo > span { flex: 1 1 180px; }\n.bcm-notice-error { color: var(--bcm-danger); background: var(--bcm-danger-bg); }\n.bcm-notebook .bcm-import-preview h3 { font-size: 15px; margin-block-end: 6px; }\n.bcm-notebook .bcm-import-preview p { margin-block-end: 10px; }\n\n.bcm-note-list { padding-inline: 18px; }\n.bcm-note {\n  display: grid;\n  min-width: 0;\n  gap: 10px;\n  padding-block: 16px 18px;\n  border-block-start: 1px solid var(--bcm-line);\n}\n.bcm-meta-tags { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }\n.bcm-tag-series, .bcm-tag-episode {\n  max-width: 100%;\n  padding: 3px 8px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 14px;\n  background: var(--bcm-subtle);\n  color: #374151;\n  font-size: 12px;\n  overflow-wrap: anywhere;\n}\n.bcm-tag-series { font-weight: 600; }\n.bcm-tag-episode { background: var(--bcm-bg); }\n.bcm-image-placeholder {\n  display: grid;\n  place-items: center;\n  aspect-ratio: 16 / 9;\n  overflow: hidden;\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  color: var(--bcm-muted);\n  font-size: 13px;\n  text-align: center;\n}\n.bcm-note-image { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }\n.bcm-playback-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }\n.bcm-notebook .bcm-play-button { font-variant-numeric: tabular-nums; font-weight: 600; }\n.bcm-save-state { text-align: end; }\n.bcm-save-error { color: var(--bcm-danger); }\n.bcm-empty { padding: 26px 0; border-block-start: 1px solid var(--bcm-line); color: var(--bcm-muted); }\n.bcm-notebook .bcm-empty h3 { margin-block-end: 6px; color: var(--bcm-text); font-size: 16px; }\n.bcm-pagination {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n  padding: 12px 18px;\n  border-block-start: 1px solid var(--bcm-line);\n}\n.bcm-notebook .bcm-storage-note { padding: 12px 18px 18px; color: var(--bcm-muted); font-size: 12px; }\n\n@media (max-width: 440px) {\n  .bcm-notebook-header, .bcm-filters, .bcm-note-list, .bcm-pagination { padding-inline: 12px; }\n  .bcm-notebook-header .bcm-toolbar .bcm-button { padding-inline: 6px; font-size: 12px; }\n  .bcm-notices, .bcm-undo, .bcm-import-preview { margin-inline: 12px; }\n  .bcm-notebook .bcm-input, .bcm-notebook .bcm-select { font-size: 16px; }\n}\n@media (max-height: 420px) {\n  .bcm-notebook-header { padding-block: 8px; }\n  .bcm-notebook .bcm-subtitle { display: none; }\n  .bcm-notebook-header .bcm-toolbar { margin-block-start: 6px; }\n}\n@media (forced-colors: active) {\n  .bcm-notebook { border-color: CanvasText; }\n  .bcm-notebook .bcm-button { border-color: ButtonText; }\n}\n";
 
   // src/main.js
-  var VERSION = "3.1.1";
+  var VERSION = "3.2.0";
   var clamp = (n, low, high) => Math.max(low, Math.min(high, n));
   var BUTTON_LIKE = 'button, a[href], summary, [role="button"], [role="link"]';
   var SLIDER_LIKE = 'input[type="range"], [role="slider"]';
@@ -2723,6 +2961,7 @@
     let edit = false, peek = false, wheeling = false, captureBusy = false, initialized = false;
     let hideTimer, wheelTimer, saveTimer, toastTimer, frame, drag, configSeries;
     let countGeneration = 0, panelReturnFocus;
+    let syncGeneration = 0, syncView = null, dockSync = null;
     let geometryDirty = false;
     const notification = el("div", "bcm-notification");
     notification.hidden = true;
@@ -2768,6 +3007,41 @@
       }, duration);
     }
     const fail2 = (error) => notify(error?.message || "操作失败，请重试。", { kind: "error" });
+    function syncControls() {
+      const group = el("span", "bcm-sync-controls");
+      group.hidden = true;
+      const badge = el("span", "bcm-sync-badge");
+      badge.hidden = true;
+      const link = el("a", "bcm-sync-link", "打开 Fluent 开练 ↗");
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.addEventListener("click", (event) => event.stopPropagation());
+      group.append(badge, link);
+      return group;
+    }
+    function renderSyncStatus(group) {
+      if (!group) return;
+      group.hidden = !syncView;
+      const [badge, link] = group.children;
+      badge.hidden = !syncView?.pending;
+      const label = syncView?.pending ? `待同步 ${syncView.pending}` : "";
+      if (badge.textContent !== label) badge.textContent = label;
+      if (syncView) link.href = syncView.href;
+      else link.removeAttribute("href");
+    }
+    const notebookSync = syncControls();
+    async function refreshSyncStatus() {
+      const generation = ++syncGeneration;
+      const status = await sync.status().catch(() => null);
+      if (generation !== syncGeneration) return;
+      syncView = status;
+      renderSyncStatus(notebookSync);
+      renderSyncStatus(dockSync);
+    }
+    function catchUp() {
+      void refreshSyncStatus();
+      if (settings.getSync().auto && !document.hidden) void sync.syncPending().then(refreshSyncStatus);
+    }
     const panel = el("section", "bcm-panel");
     panel.hidden = true;
     panel.inert = true;
@@ -2914,12 +3188,13 @@
       }
       form.append(shortcutSection);
       const desktopSection = el("fieldset", "bcm-shortcut-section");
-      desktopSection.append(el("legend", "", "同步到本机英语学习器"));
+      desktopSection.append(el("legend", "", "同步到本机 Fluent"));
       const baseLabel = el("label");
       baseLabel.append(el("span", "", "本机地址"));
       const baseInput = el("input");
       baseInput.type = "text";
       baseInput.autocomplete = "off";
+      baseInput.placeholder = DEFAULT_SYNC_BASE;
       const savedSync = settings.getSync();
       baseInput.value = savedSync.base;
       baseLabel.append(baseInput);
@@ -2928,7 +3203,8 @@
       autoInput.type = "checkbox";
       autoInput.checked = savedSync.auto;
       autoLabel.append(el("span", "", "记录后自动发送"), autoInput);
-      const syncStatus = el("p", "bcm-shortcut-hint", savedSync.token ? "已保存配对码。" : "配对码请从桌面端设置获取。");
+      const syncStatus = el("p", "bcm-shortcut-hint", savedSync.token ? "已保存配对码。" : "在 Fluent 的「B 站看剧」配对设置中生成配对码。");
+      const autoHint = el("p", "bcm-shortcut-hint", "自动发送开启后，离线记录会在打开页面、切回此页或打开记录库时尝试补传。");
       syncStatus.setAttribute("role", "status");
       const pairActions = el("div", "bcm-panel-actions");
       const trusted = (event, action) => {
@@ -2943,15 +3219,17 @@
         if (!/^[\w-]{1,128}$/.test(token)) throw new Error("配对码格式无效");
         settings.setSync({ base, token, auto: autoInput.checked });
         syncStatus.textContent = "配对码已保存，可以测试连接。";
+        catchUp();
       })), button2("测试连接", (event) => trusted(event, async () => {
         await sync.ping({ base: baseInput.value, token: settings.getSync().token });
         syncStatus.textContent = "桌面学习器连接正常。";
       })), button2("清除配对", (event) => trusted(event, () => {
-        settings.setSync({ base: savedSync.base, token: "", auto: false });
+        settings.setSync({ base: settings.getSync().base, token: "", auto: false });
         autoInput.checked = false;
         syncStatus.textContent = "已清除配对。场景仍可通过 JSON 导出。";
+        catchUp();
       })));
-      desktopSection.append(baseLabel, autoLabel, pairActions, syncStatus);
+      desktopSection.append(baseLabel, autoLabel, autoHint, pairActions, syncStatus);
       form.append(desktopSection);
       const actions = el("div", "bcm-panel-actions");
       const submit = el("button", "bcm-primary", "保存设置");
@@ -2984,6 +3262,7 @@
               token: pairing.token,
               auto: autoInput.checked
             });
+            catchUp();
           } catch (error) {
             syncStatus.textContent = error.message;
             return;
@@ -3007,10 +3286,12 @@
       player,
       notify,
       version: VERSION,
-      onChange: updateCount,
+      syncControls: notebookSync,
+      onChange: () => Promise.all([updateCount(), refreshSyncStatus()]),
+      onOpen: catchUp,
       onHelp: showHelp,
       onSettings: showSettings,
-      onSync: (ids) => sync.push(ids)
+      onSync: (ids) => sync.push(ids).finally(refreshSyncStatus)
     });
     root.append(notebook.element);
     async function updateCount() {
@@ -3087,30 +3368,25 @@
       captureBusy = true;
       try {
         const current = player.getCurrent();
-        const time = player.getTime();
-        let shot;
-        try {
-          shot = await player.capture();
-        } catch (error) {
-          if (!["FRAME_UNAVAILABLE", "CAPTURE_FAILED", "CAPTURE_TIMEOUT"].includes(error.code)) throw error;
-          if (!current || time === null || !current.sourceReady) throw error;
-          shot = { identity: current.identity, time, imageBlob: null };
-        }
+        const geometry = current?.identity.seriesId === configSeries ? config : settings.get(current?.identity.seriesId);
+        const { left, top, width, height } = geometry;
+        const shot = await player.capture();
         const note = {
           id: `note_${crypto.randomUUID()}`,
           ...shot.identity,
           time: shot.time,
           timeStr: formatTime(shot.time),
           userNote: "",
-          createdAt: Date.now()
+          createdAt: Date.now(),
+          maskRect: { left, top, width, height }
         };
         if (shot.imageBlob) note.imageBlob = shot.imageBlob;
+        if (shot.contextFrames) note.contextFrames = shot.contextFrames;
+        if (shot.captionText) note.captionText = shot.captionText;
         await repo.save(note);
-        const pairing = settings.getSync();
-        if (event?.isTrusted && pairing.token && pairing.auto) {
-          void sync.push([note.id]).catch((error) => notify(`记录已留在本机，暂未发送 · ${error.message}`));
-        }
         notify(shot.imageBlob ? `已记录 ${note.timeStr}` : `已记录 ${note.timeStr}，截图不可用`, { kind: "success", duration: 1600 });
+        if (event?.isTrusted) catchUp();
+        else void refreshSyncStatus();
         void updateCount();
         if (notebook.isOpen()) void notebook.refresh();
       } catch (error) {
@@ -3136,7 +3412,7 @@
       clearTimeout(hideTimer);
       mask?.remove();
       dock?.remove();
-      mask = dock = null;
+      mask = dock = dockSync = null;
       if (container?.dataset.bcmPositionOwner === VERSION) {
         container.style.position = container.dataset.bcmPreviousPosition || "";
         delete container.dataset.bcmPositionOwner;
@@ -3229,6 +3505,9 @@
         b.dataset.action = name;
         dock.append(b);
       }
+      dockSync = syncControls();
+      renderSyncStatus(dockSync);
+      dock.append(dockSync);
       container.append(mask, dock);
       container.addEventListener("pointermove", wakeDock, { signal, passive: true });
       container.addEventListener("pointerenter", wakeDock, { signal, passive: true });
@@ -3362,13 +3641,18 @@
       if (!notification.hidden) schedulePaint();
     }, { capture: true, passive: true, signal: events.signal });
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && snapshot) {
+      if (document.hidden) return;
+      catchUp();
+      if (snapshot) {
         config = settings.get(configSeries);
         peek = false;
         paint();
         updateCount();
         if (notebook.isOpen()) void notebook.refresh();
       }
+    }, { signal: events.signal });
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) catchUp();
     }, { signal: events.signal });
     window.addEventListener("pagehide", () => {
       saveGeometry();
@@ -3385,6 +3669,7 @@
       for (const timer of [hideTimer, wheelTimer, saveTimer, toastTimer]) clearTimeout(timer);
       if (frame != null) cancelAnimationFrame(frame);
     }, { once: true });
+    catchUp();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

@@ -11,7 +11,7 @@ async function boot(page) {
     body: route.request().url().includes('/__bcm__/bundle.js') ? script : fixture,
   }));
   await page.goto(url);
-  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.1.1');
+  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.2.0');
   await expect(page.locator('.bcm-dock')).toBeVisible();
   await page.waitForFunction(() => document.querySelector('video').readyState >= 2);
 }
@@ -277,23 +277,23 @@ test('desktop and narrow layouts keep controls inside the viewport',async({page}
   await page.keyboard.press('Escape');
   await dockClick(page, 'capture');
   await expect(page.locator('.bcm-notification')).toHaveText('已记录 00:42');
-  await page.screenshot({path:'artifacts/v3.1.1-desktop-player.png'});
+  await page.screenshot({path:'artifacts/v3.2.0-desktop-player.png'});
   await dockClick(page, 'notebook');
   await expect(page.locator('.bcm-note-image')).toBeVisible();
   await expect(page.locator('.bcm-notification')).toBeHidden();
-  await page.screenshot({path:'artifacts/v3.1.1-desktop.png'});
+  await page.screenshot({path:'artifacts/v3.2.0-desktop.png'});
   await page.setViewportSize({width:390,height:780});
   const notebook = page.locator('.bcm-notebook');
   await expect(notebook).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await expect(dock).toHaveCSS('top', '48px');
   expect(await notebook.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
   expect(await notebook.locator('.bcm-notebook-scroll').evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.1.1-narrow.png'});
+  await page.screenshot({path:'artifacts/v3.2.0-narrow.png'});
   await notebook.getByRole('button', { name: '设置' }).click();
   const panel = page.locator('.bcm-panel');
   await expect(panel).toHaveCSS('color-scheme', 'light');
   expect(await panel.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.1.1-narrow-settings.png'});
+  await page.screenshot({path:'artifacts/v3.2.0-narrow-settings.png'});
   expect(errors).toEqual([]);
 });
 
@@ -433,7 +433,7 @@ test('pairs locally, retries an offline send and skips acknowledged notes after 
     window.GM_setValue = (key, value) => values.set(key, value);
     window.GM_xmlhttpRequest = options => {
       const url = new URL(options.url);
-      if (url.origin !== 'http://127.0.0.1:8765' || options.redirect !== 'error' ||
+      if (url.origin !== 'http://localhost:8082' || options.redirect !== 'error' ||
           options.headers['X-Scene-Sync-Token'] !== 'synthetic-pair-code') {
         options.onload({ status: 403, finalUrl: options.url });
         return;
@@ -500,4 +500,85 @@ test('saves the loopback address and auto-send preference before pairing', async
   await dockClick(page, 'version');
   await expect(page.getByLabel('本机地址')).toHaveValue('http://localhost:8768');
   await expect(page.getByLabel('记录后自动发送')).toBeChecked();
+});
+
+test('captures context while playing, queues offline and silently catches up through Fluent v2', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    const pairing = JSON.stringify({ base: 'http://localhost:8082', token: 'synthetic-pair-code', auto: true });
+    window.GM_getValue = (key, fallback) => key === 'bili_caption_study_scene_sync' ? pairing : fallback;
+    window.GM_setValue = () => {};
+    window.sampleTimes = [];
+    window.receivedNotes = [];
+    window.pingTimeouts = [];
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (done, type, quality) {
+      const time = window.fixture?.time;
+      return encode.call(this, blob => {
+        done(blob);
+        if (quality === 0.72 && blob) window.sampleTimes.push(time);
+      }, type, quality);
+    };
+    window.GM_xmlhttpRequest = options => {
+      const respond = response => options.onload({ status: 200, finalUrl: options.url, responseText: JSON.stringify(response) });
+      if (options.method === 'GET') window.pingTimeouts.push(options.timeout);
+      if (sessionStorage.getItem('fluent-online') !== 'true') return options.ontimeout();
+      if (options.method === 'GET') return respond({ ok: true, app: 'fluent', protocol: 2 });
+      window.receivedNotes.push(...JSON.parse(options.data).notes);
+      respond({ imported: 1, updated: 0, duplicates: 0 });
+    };
+  });
+  await boot(page);
+  await page.evaluate(() => {
+    fixture.time = 39;
+    const subtitle = document.createElement('div');
+    subtitle.className = 'bpx-player-subtitle-panel-text';
+    subtitle.textContent = 'I will see you tomorrow.';
+    document.querySelector('.bpx-player-video-wrap').append(subtitle);
+  });
+  await page.waitForFunction(() => sampleTimes.includes(39));
+  await page.evaluate(() => { fixture.time = 40.5; });
+  await page.waitForFunction(() => sampleTimes.includes(40.5));
+  await page.evaluate(() => { fixture.time = 42; });
+  await page.keyboard.press('c');
+  await expect(page.locator('.bcm-notification')).toContainText('已记录 00:42');
+  const dock = page.locator('.bcm-dock');
+  await expect(dock.locator('.bcm-sync-badge')).toHaveText('待同步 1');
+  await expect.poll(() => page.evaluate(() => pingTimeouts.slice())).toEqual([2000]);
+  await expect(page.locator('.bcm-notification[data-kind="error"]')).toBeHidden();
+  expect(await page.evaluate(() => receivedNotes)).toEqual([]);
+  expect(await page.evaluate(() => document.querySelector('video').paused)).toBe(false);
+
+  await page.setViewportSize({ width: 390, height: 780 });
+  await dockClick(page, 'notebook');
+  const notebook = page.locator('.bcm-notebook');
+  await expect(notebook.locator('.bcm-sync-badge')).toHaveText('待同步 1');
+  for (const area of [dock, notebook]) {
+    await expect(area.getByRole('link', { name: '打开 Fluent 开练 ↗' })).toHaveAttribute('href', 'http://localhost:8082/bridge?tab=scenes');
+    expect(await area.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  }
+  await expect.poll(() => page.evaluate(() => pingTimeouts.length)).toBe(2);
+  await page.evaluate(() => {
+    sessionStorage.setItem('fluent-online', 'true');
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect(notebook.locator('.bcm-sync-badge')).toBeHidden();
+  const notes = await page.evaluate(() => receivedNotes.slice());
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toMatchObject({
+    time: 42, timestampUrl: `${url}?t=42`, captionText: 'I will see you tomorrow.',
+    maskRect: { left: 15, top: 84, width: 70, height: 7.2 },
+    imageUrl: expect.stringMatching(/^data:image\/jpeg;base64,/),
+    contextFrames: [
+      { offsetSec: -3, imageUrl: expect.stringMatching(/^data:image\/jpeg;base64,/) },
+      { offsetSec: -1.5, imageUrl: expect.stringMatching(/^data:image\/jpeg;base64,/) }
+    ]
+  });
+  await page.reload();
+  await dockClick(page, 'notebook');
+  await expect(notebook.getByRole('link', { name: '打开 Fluent 开练 ↗' })).toBeVisible();
+  await expect(notebook.locator('.bcm-sync-badge')).toBeHidden();
+  expect(await page.evaluate(() => receivedNotes)).toEqual([]);
+  expect(errors).toEqual([]);
 });

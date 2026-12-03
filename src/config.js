@@ -1,5 +1,6 @@
 import { DEFAULT_SHORTCUTS, SHORTCUT_ACTIONS, normalizeShortcut, normalizeShortcutsMap } from './shortcuts.js';
 
+export const DEFAULT_SYNC_BASE = 'http://localhost:8082';
 const SYNC_KEY = 'bili_caption_study_scene_sync';
 const LEGACY_KEY = 'bili_caption_mask_v200_cfg';
 const GLOBAL_KEY = 'bili_caption_mask_v240_global';
@@ -208,7 +209,7 @@ export function createConfigStore(options = {}) {
     function getSync() {
         checkOpen();
         const stored = useGM && read(SYNC_KEY);
-        return { base: stored?.base || 'http://127.0.0.1:8765',
+        return { base: stored?.base || DEFAULT_SYNC_BASE,
             token: stored?.token || '', auto: stored?.auto === true };
     }
 

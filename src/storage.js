@@ -7,6 +7,7 @@ const MIGRATION_KEY = 'legacy-v200-imported';
 const FORMAT = 'caption-study-backup';
 const MAX_NOTES = 5000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_CONTEXT_BYTES = 2 * 1024 * 1024;
 const MAX_BACKUP_BYTES = 100 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const REVIEW_STATES = new Set(['new', 'learning', 'mastered']);
@@ -77,14 +78,48 @@ function normalizeSource(value) {
     };
 }
 
-function imageSize(url) {
+function imageSize(url, maxBytes = MAX_IMAGE_BYTES) {
+    const limitMessage = `单张截图不能超过 ${maxBytes / 1024 / 1024} MiB`;
     if (typeof url !== 'string') fail('截图必须是图片 data URL');
-    if (url.length > MAX_IMAGE_BYTES * 4 / 3 + 100) fail('单张截图不能超过 10 MiB');
+    if (url.length > maxBytes * 4 / 3 + 100) fail(limitMessage);
     const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]*={0,2})$/.exec(url);
     if (!match || !match[2] || match[2].length % 4 !== 0) fail('截图只支持 JPEG、PNG 或 WebP 的 base64 data URL');
     const bytes = match[2].length / 4 * 3 - (match[2].endsWith('==') ? 2 : match[2].endsWith('=') ? 1 : 0);
-    if (bytes > MAX_IMAGE_BYTES) fail('单张截图不能超过 10 MiB');
+    if (bytes > maxBytes) fail(limitMessage);
     return bytes;
+}
+
+function imageFields(input, maxBytes = MAX_IMAGE_BYTES) {
+    if (input.imageBlob != null) {
+        if (!(input.imageBlob instanceof Blob) || !IMAGE_TYPES.has(input.imageBlob.type) || input.imageBlob.size === 0) {
+            fail('截图 Blob 必须是 JPEG、PNG 或 WebP 图片');
+        }
+        if (input.imageBlob.size > maxBytes) fail(`单张截图不能超过 ${maxBytes / 1024 / 1024} MiB`);
+        return { imageBlob: input.imageBlob };
+    }
+    if (input.imageUrl == null || input.imageUrl === '') return null;
+    imageSize(input.imageUrl, maxBytes);
+    return { imageUrl: input.imageUrl };
+}
+
+function normalizeMaskRect(rect) {
+    if (rect === undefined) return undefined;
+    if (!rect || typeof rect !== 'object' || Array.isArray(rect)) fail('遮罩位置格式无效');
+    return Object.fromEntries(['left', 'top', 'width', 'height'].map(key => {
+        if (!Object.hasOwn(rect, key)) fail('遮罩位置必须包含左边距、上边距、宽度和高度');
+        return [key, number(rect[key] ?? null, undefined, '遮罩位置', 100)];
+    }));
+}
+
+function normalizeContextFrames(frames) {
+    if (frames === undefined) return [];
+    if (!Array.isArray(frames) || frames.length > 2) fail('前序画面最多保留 2 张');
+    return Array.from(frames, frame => {
+        if (!frame || !Number.isFinite(frame.offsetSec) || frame.offsetSec >= 0) fail('前序画面时间偏移无效');
+        const image = imageFields(frame, MAX_CONTEXT_BYTES);
+        if (!image) fail('前序画面缺少图片');
+        return { offsetSec: frame.offsetSec, ...image };
+    });
 }
 
 function splitNote(input, { legacy = false, seriesId } = {}) {
@@ -105,15 +140,12 @@ function splitNote(input, { legacy = false, seriesId } = {}) {
     }).filter(Boolean))];
     // Preserve legacy tags and schedule fields in the v1 backup format.
     const interval = input.interval === undefined || input.interval === null ? 0 : number(input.interval, 0, '复习间隔', 36500);
-    let media = null;
-    if (input.imageBlob !== undefined && input.imageBlob !== null) {
-        if (!(input.imageBlob instanceof Blob) || !IMAGE_TYPES.has(input.imageBlob.type) || input.imageBlob.size === 0) fail('截图 Blob 必须是 JPEG、PNG 或 WebP 图片');
-        if (input.imageBlob.size > MAX_IMAGE_BYTES) fail('单张截图不能超过 10 MiB');
-        media = { id, imageBlob: input.imageBlob };
-    } else if (input.imageUrl !== undefined && input.imageUrl !== null && input.imageUrl !== '') {
-        imageSize(input.imageUrl);
-        media = { id, imageUrl: input.imageUrl };
-    }
+    const image = imageFields(input);
+    const contextFrames = normalizeContextFrames(input.contextFrames);
+    const maskRect = normalizeMaskRect(input.maskRect);
+    const captionText = text(input.captionText, '', 500, '软字幕');
+    const media = image || contextFrames.length ? { id, ...image } : null;
+    if (contextFrames.length) media.contextFrames = contextFrames;
     const note = {
         id,
         seriesId: sid,
@@ -132,8 +164,10 @@ function splitNote(input, { legacy = false, seriesId } = {}) {
         lastReviewedAt: optionalTime(input.lastReviewedAt, '最近复习时间'),
         createdAt,
         updatedAt: number(input.updatedAt, createdAt, '修改时间'),
-        hasImage: Boolean(media)
+        hasImage: Boolean(image)
     };
+    if (maskRect) note.maskRect = maskRect;
+    if (input.captionText !== undefined) note.captionText = captionText;
     return { note, media };
 }
 
@@ -172,6 +206,23 @@ async function blobToDataURL(blob) {
     return `data:${blob.type};base64,${btoa(binary)}`;
 }
 
+async function serializeImage({ imageBlob, ...fields }) {
+    if (imageBlob) fields.imageUrl = await blobToDataURL(imageBlob);
+    return fields;
+}
+
+async function serializeNote({ hasImage, contextFrames, ...entry }) {
+    const note = await serializeImage(entry);
+    if (contextFrames?.length) note.contextFrames = await Promise.all(contextFrames.map(serializeImage));
+    note.timestampUrl = timestampUrl(note);
+    return note;
+}
+
+export function needsSceneSync(note, receipt) {
+    const previous = receipt?.updatedAt ?? receipt?.syncedAt ?? note.createdAt;
+    return !receipt || (Boolean(note.userNote?.trim()) && note.updatedAt > previous);
+}
+
 function validateBackup(data) {
     if (!data || data.format !== FORMAT || data.schemaVersion !== 1 || !Array.isArray(data.notes)) fail('备份格式或版本不受支持');
     if (data.notes.length > MAX_NOTES) fail('单次导入不能超过 5000 张卡片');
@@ -189,12 +240,17 @@ function validateBackup(data) {
             if (typeof input[key] !== 'number') fail(`备份卡片的 ${key} 字段必须是数字`);
         }
         if (!input.source || typeof input.source !== 'object' || Array.isArray(input.source)) fail('备份卡片的视频来源格式无效');
-        if (input?.imageBlob !== undefined) fail('JSON 备份必须使用图片 data URL，不能使用 Blob');
         const entry = splitNote(input);
+        const images = [entry.media, ...(entry.media?.contextFrames ?? [])].filter(Boolean);
+        if (input.imageBlob !== undefined || images.some(image => image.imageBlob !== undefined)) {
+            fail('JSON 备份必须使用图片 data URL，不能使用 Blob');
+        }
         if (ids.has(entry.note.id)) fail(`备份包含重复卡片 ID：${entry.note.id}`);
         ids.add(entry.note.id);
         totalBytes += JSON.stringify(entry.note).length * 2;
-        if (entry.media) totalBytes += imageSize(entry.media.imageUrl);
+        for (const image of images) {
+            if (image.imageUrl) totalBytes += imageSize(image.imageUrl);
+        }
         if (totalBytes > MAX_BACKUP_BYTES) fail('单次导入的数据不能超过 100 MiB');
         return entry;
     });
@@ -396,7 +452,13 @@ export function createRepository(options = {}) {
                 try {
                     const { id: ignored, ...oldImage } = image.result || {};
                     const replacingImage = Object.hasOwn(patch, 'imageBlob') || Object.hasOwn(patch, 'imageUrl');
-                    const entry = splitNote({ ...request.result, ...(replacingImage ? {} : oldImage), ...patch, id, updatedAt: Date.now() });
+                    if (replacingImage) {
+                        delete oldImage.imageBlob;
+                        delete oldImage.imageUrl;
+                    }
+                    const previous = request.result;
+                    const updatedAt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(Date.now(), previous.updatedAt + 1));
+                    const entry = splitNote({ ...previous, ...oldImage, ...patch, id, updatedAt });
                     notes.put(entry.note);
                     if (entry.media) media.put(entry.media);
                     else media.delete(id);
@@ -480,19 +542,42 @@ export function createRepository(options = {}) {
         });
     }
 
+    async function listPendingSync(scope) {
+        await ready();
+        return transaction(['notes', 'meta'], 'readonly', (tx, set) => {
+            const pending = [];
+            set(pending);
+            const meta = tx.objectStore('meta');
+            const request = tx.objectStore('notes').index('by_created').openCursor();
+            request.onsuccess = () => {
+                const cursor = request.result;
+                if (!cursor) return;
+                const receipt = meta.get(`scene-sync:${scope}:${cursor.primaryKey}`);
+                receipt.onsuccess = () => {
+                    if (needsSceneSync(cursor.value, receipt.result)) pending.push(cursor.primaryKey);
+                    cursor.continue();
+                };
+            };
+        });
+    }
+
     async function markSynced(scope, id, updatedAt) {
         await ready();
         return transaction(['meta'], 'readwrite', tx => {
-            tx.objectStore('meta').put({ key: `scene-sync:${scope}:${id}`, updatedAt });
+            const meta = tx.objectStore('meta');
+            const key = `scene-sync:${scope}:${id}`;
+            const request = meta.get(key);
+            request.onsuccess = () => {
+                const previous = request.result?.updatedAt ?? request.result?.syncedAt;
+                if (previous === undefined || updatedAt >= previous) meta.put({ key, updatedAt });
+            };
         });
     }
 
     async function syncNote(id) {
         const entry = await get(id);
         if (!entry) return null;
-        const { imageBlob, hasImage, ...note } = entry;
-        if (imageBlob) note.imageUrl = await blobToDataURL(imageBlob);
-        return note;
+        return serializeNote(entry);
     }
 
     async function exportBackup({ seriesId = null, sourceId = null, query = '', includeImages = true } = {}) {
@@ -516,12 +601,7 @@ export function createRepository(options = {}) {
             };
         });
         const notes = [];
-        for (const entry of entries) {
-            const { imageBlob, hasImage, ...note } = entry;
-            if (imageBlob) note.imageUrl = await blobToDataURL(imageBlob);
-            note.timestampUrl = timestampUrl(note);
-            notes.push(note);
-        }
+        for (const entry of entries) notes.push(await serializeNote(entry));
         return { format: FORMAT, schemaVersion: 1, exportedAt: new Date().toISOString(), notes };
     }
 
@@ -559,5 +639,5 @@ export function createRepository(options = {}) {
 
     function close() { closed = true; db?.close(); db = null; }
     return { ready, list, get, save, update, remove, restore, count, exportBackup, previewImport, importBackup, close,
-        getSyncReceipt, markSynced, syncNote };
+        getSyncReceipt, listPendingSync, markSynced, syncNote };
 }

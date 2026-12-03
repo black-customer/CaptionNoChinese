@@ -7,6 +7,9 @@ const PLAYER_SELECTOR = PLAYER_SELECTORS.join(',');
 const SEEK_PARAM = 'bcm_seek';
 const SOURCE_PARAM = 'bcm_source';
 const MAX_JSON_LENGTH = 2_000_000;
+const PRE_CAPTURE_INTERVAL = 1500;
+const PRE_CAPTURE_BYTES = 150_000;
+const CAPTION_SELECTOR = '.bpx-player-subtitle-panel-text';
 
 function playerError(code, message, cause) {
     const error = new Error(message);
@@ -236,6 +239,10 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
     let pendingResume = null;
     let identityCache = null;
     let identityDirty = true;
+    let preCapture = null;
+    let preCaptureTimer = null;
+    let encodingFrame = false;
+    let pageHidden = false;
 
     function queryAll(root, selector) {
         try { return Array.from(root?.querySelectorAll?.(selector) ?? []); } catch { return []; }
@@ -416,6 +423,90 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
             (typeof media.readyState === 'number' ? media.readyState >= 1 : Number.isFinite(media.duration) && media.duration > 0));
     }
 
+    function drawFrame(canvas, drawable, maxWidth, maxHeight = Infinity) {
+        if (!drawable || (drawable.tagName?.toLowerCase() === 'video' &&
+            typeof drawable.readyState === 'number' && drawable.readyState < 2)) {
+            throw playerError('FRAME_UNAVAILABLE', '当前视频画面尚未就绪，可保存时间书签');
+        }
+        const sourceWidth = drawable.videoWidth || drawable.width;
+        const sourceHeight = drawable.videoHeight || drawable.height;
+        if (!(sourceWidth > 0 && sourceHeight > 0)) throw playerError('FRAME_UNAVAILABLE', '当前视频画面尚未就绪');
+        const scale = Math.min(1, maxWidth / sourceWidth, maxHeight / sourceHeight);
+        const width = Math.max(1, Math.round(sourceWidth * scale));
+        const height = Math.max(1, Math.round(sourceHeight * scale));
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Canvas 2D context unavailable');
+        context.drawImage(drawable, 0, 0, width, height);
+        return { width, height };
+    }
+
+    function clearPreCapture() {
+        clearTimer(preCaptureTimer);
+        preCaptureTimer = null;
+        if (preCapture?.canvas) preCapture.canvas.width = preCapture.canvas.height = 0;
+        if (preCapture) preCapture.frames.length = 0;
+        preCapture = null;
+    }
+
+    function updatePreCapture(snapshot) {
+        const media = snapshot?.media;
+        if (pageHidden || document.hidden || !ready(snapshot) || !snapshot.drawable ||
+            media.paused || media.ended || media.seeking) {
+            clearPreCapture();
+            return;
+        }
+        const sourceId = snapshot.identity.source.sourceId;
+        const resource = mediaResource(media);
+        if (preCapture?.media !== media || preCapture.drawable !== snapshot.drawable ||
+            preCapture.sourceId !== sourceId || preCapture.resource !== resource) {
+            clearPreCapture();
+            preCapture = { media, drawable: snapshot.drawable, sourceId, resource, frames: [] };
+        }
+        if (!preCapture.blocked && preCaptureTimer === null) preCaptureTimer = setTimer(sampleFrame, PRE_CAPTURE_INTERVAL);
+    }
+
+    function sampleFrame() {
+        preCaptureTimer = null;
+        const previous = preCapture;
+        updatePreCapture(getCurrent());
+        if (!previous || preCapture !== previous || encodingFrame) return;
+        const { media, drawable, frames } = previous;
+        const time = media.currentTime;
+        if (!Number.isFinite(time) || time < 0 || frames.at(-1)?.time === time) return;
+        try {
+            const canvas = previous.canvas ??= document.createElement('canvas');
+            drawFrame(canvas, drawable, 640, 640);
+            encodingFrame = true;
+            canvas.toBlob(blob => {
+                encodingFrame = false;
+                if (preCapture !== previous) return;
+                if (!blob || blob.type !== 'image/jpeg' || !blob.size || blob.size >= PRE_CAPTURE_BYTES) return;
+                frames.push({ time, imageBlob: blob });
+                while (frames.length > 2 || frames.reduce((sum, frame) => sum + frame.imageBlob.size, 0) >= PRE_CAPTURE_BYTES) {
+                    frames.shift();
+                }
+            }, 'image/jpeg', 0.72);
+        } catch (error) {
+            encodingFrame = false;
+            if (error.code === 'FRAME_UNAVAILABLE') return;
+            previous.blocked = true;
+            clearTimer(preCaptureTimer);
+            preCaptureTimer = null;
+            if (previous.canvas) previous.canvas.width = previous.canvas.height = 0;
+            previous.canvas = null;
+        }
+    }
+
+    function readCaption(container) {
+        const host = container.closest?.('.bpx-player-container, .squirtle-player, .bilibili-player') ?? document;
+        return queryAll(host, CAPTION_SELECTOR)
+            .filter(element => visible(element) &&
+                element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false)
+            .map(element => element.textContent?.trim()).filter(Boolean).join('\n').slice(0, 500);
+    }
+
     function finishWaiter(waiter, error, snapshot) {
         waiting.delete(waiter);
         clearTimer(waiter.timer);
@@ -442,6 +533,7 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
             recoveryAttempts = 0;
         }
         const snapshot = getCurrent();
+        updatePreCapture(snapshot);
         checkWaiters(snapshot);
         if (!sameSnapshot(lastSnapshot, snapshot)) {
             lastSnapshot = snapshot;
@@ -490,24 +582,17 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
         if (!Number.isFinite(time) || time < 0) throw playerError('TIME_UNAVAILABLE', '当前播放器无法提供可靠的时间戳');
         if (!snapshot.sourceReady) throw playerError('SOURCE_NOT_READY', '视频正在切换，请画面就绪后再收藏');
         if (!ready(snapshot)) throw playerError('TIME_UNAVAILABLE', '播放器尚未就绪，请稍后收藏');
-        const drawable = snapshot.drawable;
-        if (!drawable) throw playerError('FRAME_UNAVAILABLE', '当前播放器暂不支持截图，可保存时间书签');
-        if (drawable.tagName?.toLowerCase() === 'video' && typeof drawable.readyState === 'number' && drawable.readyState < 2) {
-            throw playerError('FRAME_UNAVAILABLE', '当前视频画面尚未就绪，可保存时间书签');
-        }
-        const sourceWidth = drawable.videoWidth || drawable.width;
-        const sourceHeight = drawable.videoHeight || drawable.height;
-        if (!(sourceWidth > 0 && sourceHeight > 0)) throw playerError('FRAME_UNAVAILABLE', '当前视频画面尚未就绪');
-        const scale = Math.min(1, 960 / sourceWidth);
-        const width = Math.max(1, Math.round(sourceWidth * scale));
-        const height = Math.max(1, Math.round(sourceHeight * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
+        updatePreCapture(snapshot);
+        const result = { time, identity: snapshot.identity, imageBlob: null };
+        const captionText = readCaption(snapshot.container);
+        if (captionText) result.captionText = captionText;
+        const contextFrames = (preCapture?.frames ?? []).map(frame => ({
+            offsetSec: frame.time - time, imageBlob: frame.imageBlob
+        })).filter(frame => frame.offsetSec >= -4.5 && frame.offsetSec <= -0.8);
+        if (contextFrames.length) result.contextFrames = contextFrames;
         try {
-            const context = canvas.getContext('2d');
-            if (!context) throw new Error('Canvas 2D context unavailable');
-            context.drawImage(drawable, 0, 0, width, height);
+            const canvas = document.createElement('canvas');
+            const dimensions = drawFrame(canvas, snapshot.drawable, 960);
             const imageBlob = await new Promise((resolve, reject) => {
                 const pending = { timer: null, cancel: null };
                 const finish = (error, blob) => {
@@ -527,10 +612,10 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
                 } catch (error) { finish(error); }
             });
             if (disposed) throw playerError('DISPOSED', '播放器已关闭');
-            return { imageBlob, width, height, time, identity: snapshot.identity };
+            return { ...result, ...dimensions, imageBlob };
         } catch (error) {
-            if (typeof error.code === 'string') throw error;
-            throw playerError('CAPTURE_FAILED', '当前画面无法截图，可保存时间书签', error);
+            if (disposed) throw playerError('DISPOSED', '播放器已关闭');
+            return result;
         }
     }
 
@@ -547,6 +632,7 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
         }
         const duration = current.media.duration;
         const target = Number.isFinite(duration) && duration > 0 ? Math.min(seconds, Math.max(0, duration - 0.05)) : seconds;
+        clearPreCapture();
         try { current.media.currentTime = Math.max(0, target); }
         catch (error) { throw playerError('SEEK_FAILED', '当前播放器暂时无法定位，请稍后重试', error); }
     }
@@ -620,6 +706,7 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
     function dispose() {
         if (disposed) return;
         disposed = true;
+        clearPreCapture();
         clearTimer(scheduled);
         clearTimer(recovery);
         for (const cleanup of cleanups.splice(0)) cleanup();
@@ -630,10 +717,18 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
         identityCache = null;
     }
 
-    for (const type of ['popstate', 'hashchange', 'resize']) listen(window, type, schedule);
+    function scheduleNavigation() {
+        if (normalizeSource(observedHref)?.sourceId !== normalizeSource(window.location.href)?.sourceId) clearPreCapture();
+        schedule();
+    }
+    for (const type of ['popstate', 'hashchange']) listen(window, type, scheduleNavigation);
+    listen(window, 'resize', schedule);
+    listen(window, 'pagehide', () => { pageHidden = true; clearPreCapture(); });
+    listen(window, 'pageshow', () => { pageHidden = false; schedule(); });
     for (const type of ['loadedmetadata', 'loadeddata']) listen(document, type, event => {
         const snapshot = getCurrent();
         if (snapshot?.media && (event.target === snapshot.media || snapshot.container.contains?.(event.target))) {
+            if (type === 'loadedmetadata' && preCapture?.media === snapshot.media) clearPreCapture();
             mediaBindings.set(snapshot.media, {
                 sourceId: snapshot.identity.source.sourceId,
                 routeId: normalizeSource(window.location.href)?.sourceId,
@@ -642,7 +737,12 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
         }
         schedule();
     }, true);
-    for (const type of ['emptied', 'play', 'durationchange', 'fullscreenchange', 'visibilitychange']) listen(document, type, schedule, true);
+    for (const type of ['pause', 'ended', 'seeking', 'emptied']) listen(document, type, event => {
+        if (event.target === preCapture?.media) clearPreCapture();
+        schedule();
+    }, true);
+    listen(document, 'visibilitychange', () => { if (document.hidden) clearPreCapture(); schedule(); });
+    for (const type of ['play', 'seeked', 'durationchange', 'fullscreenchange']) listen(document, type, schedule, true);
     const observer = window.MutationObserver ? new window.MutationObserver(schedule) : null;
     let observerStarted = false;
     function observeRoot() {
@@ -661,7 +761,7 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
         if (typeof original !== 'function') continue;
         const wrapped = function (...args) {
             const result = original.apply(this, args);
-            schedule();
+            scheduleNavigation();
             return result;
         };
         try {
