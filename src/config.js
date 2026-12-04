@@ -82,11 +82,16 @@ function onlyGlobal(config) {
     ]));
 }
 
-/** Synchronous settings using GM_getValue/GM_setValue, or localStorage. */
+/** Settings backed by script-manager storage, with synchronous reads from a GM4 cache. */
 export function createConfigStore(options = {}) {
-    const gmGet = options.gmGet;
-    const gmSet = options.gmSet;
+    const gmGet = options.gmGet ?? options.gmGetAsync;
+    const gmSet = options.gmSet ?? options.gmSetAsync;
+    const asyncRead = !options.gmGet && typeof options.gmGetAsync === 'function';
+    const asyncWrite = !options.gmSet && typeof options.gmSetAsync === 'function';
     const useGM = typeof gmGet === 'function' || typeof gmSet === 'function';
+    const cache = new Map();
+    const loading = new Map();
+    let writes = Promise.resolve();
     let disposed = false;
 
     function checkOpen() { if (disposed) throw new Error('设置存储已关闭'); }
@@ -107,6 +112,7 @@ export function createConfigStore(options = {}) {
 
     function read(key) {
         if (!useGM) return localRead(key);
+        if (asyncRead) return cache.get(key) ?? null;
         try {
             if (typeof gmGet !== 'function') return null;
             const value = gmGet(key, null);
@@ -116,6 +122,33 @@ export function createConfigStore(options = {}) {
             }
             return parse(value);
         } catch { return null; }
+    }
+
+    function load(key, refresh = false) {
+        if (!asyncRead) return;
+        if (loading.has(key)) return loading.get(key);
+        if (!refresh && cache.has(key)) return;
+        const task = Promise.resolve().then(() => gmGet(key, null)).then(value => {
+            if (!disposed) cache.set(key, parse(value));
+        }, () => {
+            if (!disposed && key === SYNC_KEY) cache.delete(key);
+        }).finally(() => loading.delete(key));
+        loading.set(key, task);
+        return task;
+    }
+
+    function serialize(task) {
+        const result = writes.then(task);
+        writes = result.catch(() => {});
+        return result;
+    }
+
+    function ready(seriesId) {
+        return Promise.all([load(LEGACY_KEY), load(GLOBAL_KEY), load(seriesKey(seriesId))]);
+    }
+
+    function readySync() {
+        if (asyncRead) return serialize(() => load(SYNC_KEY, true));
     }
 
     function legacy() {
@@ -139,25 +172,31 @@ export function createConfigStore(options = {}) {
         return { ...DEFAULTS, ...global, ...geometry };
     }
 
+    function writeError(error) {
+        if (error?.name === 'QuotaExceededError') return new Error('设置保存失败：浏览器存储空间不足');
+        return new Error(`设置保存失败${error?.message ? `：${error.message}` : ''}`);
+    }
+
     function write(key, value) {
+        const failed = error => {
+            if (key === SYNC_KEY) throw new Error('配对无法保存，请在脚本管理器中检查存储权限。');
+            throw writeError(error);
+        };
+        const cacheWritten = () => { if (asyncRead && !disposed) cache.set(key, value); };
         try {
+            checkOpen();
             const serialized = JSON.stringify(value);
             if (useGM) {
                 if (typeof gmSet !== 'function') throw new Error('GM 设置写入接口不可用');
                 const result = gmSet(key, serialized);
-                if (result && typeof result.then === 'function') {
-                    Promise.resolve(result).catch(() => {});
-                    throw new Error('请使用同步 GM_setValue 接口保存设置');
-                }
+                if (result?.then) return Promise.resolve(result).then(cacheWritten, failed);
+                cacheWritten();
             } else {
                 const storage = local();
                 if (!storage || typeof storage.setItem !== 'function') throw new Error('当前浏览器无法保存设置');
                 storage.setItem(key, serialized);
             }
-        } catch (error) {
-            if (error?.name === 'QuotaExceededError') throw new Error('设置保存失败：浏览器存储空间不足');
-            throw new Error(`设置保存失败${error?.message ? `：${error.message}` : ''}`);
-        }
+        } catch (error) { failed(error); }
     }
 
     function patch(seriesId, changes) {
@@ -191,14 +230,25 @@ export function createConfigStore(options = {}) {
                 accepted[key] = value;
             }
         }
+        if (asyncRead || asyncWrite) {
+            return serialize(async () => {
+                await ready(seriesId);
+                return applyPatch(seriesId, accepted);
+            });
+        }
+        return applyPatch(seriesId, accepted);
+    }
+
+    function applyPatch(seriesId, accepted) {
         const current = get(seriesId);
         const merged = { ...current, ...accepted };
         if (accepted.shortcuts) merged.shortcuts = { ...current.shortcuts, ...accepted.shortcuts };
         const result = normalize(merged);
         const keys = Object.keys(accepted);
-        if (keys.some(key => GEOMETRY.has(key))) write(seriesKey(seriesId), onlyGeometry(result));
-        if (keys.some(key => !GEOMETRY.has(key))) write(GLOBAL_KEY, onlyGlobal(result));
-        return result;
+        const saveGlobal = () => keys.some(key => !GEOMETRY.has(key)) ? write(GLOBAL_KEY, onlyGlobal(result)) : undefined;
+        const geometryWrite = keys.some(key => GEOMETRY.has(key)) ? write(seriesKey(seriesId), onlyGeometry(result)) : undefined;
+        const lastWrite = geometryWrite?.then ? geometryWrite.then(saveGlobal) : saveGlobal();
+        return lastWrite?.then ? lastWrite.then(() => result) : result;
     }
 
     function reset(seriesId) {
@@ -209,19 +259,22 @@ export function createConfigStore(options = {}) {
     function getSync() {
         checkOpen();
         const stored = useGM && read(SYNC_KEY);
-        return { base: stored?.base || DEFAULT_SYNC_BASE,
-            token: stored?.token || '', auto: stored?.auto === true };
+        return { base: typeof stored?.base === 'string' && stored.base ? stored.base : DEFAULT_SYNC_BASE,
+            token: typeof stored?.token === 'string' ? stored.token : '', auto: stored?.auto === true };
     }
 
     function setSync({ base, token, auto }) {
         checkOpen();
         if (typeof gmGet !== 'function' || typeof gmSet !== 'function') {
-            throw new Error('当前环境不能安全保存配对，请使用 JSON 备份');
+            throw new Error('配对需要 GM_getValue / GM.getValue 与 GM_setValue / GM.setValue 权限。');
         }
         const value = { base, token, auto: auto === true };
-        write(SYNC_KEY, value);
-        return value;
+        const save = () => {
+            const written = write(SYNC_KEY, value);
+            return written?.then ? written.then(() => value) : value;
+        };
+        return asyncRead || asyncWrite ? serialize(save) : save();
     }
 
-    return { get, patch, reset, dispose, getSync, setSync };
+    return { get, patch, reset, dispose, ready, readySync, getSync, setSync };
 }

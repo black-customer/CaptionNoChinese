@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 剧集双语字幕羽化遮罩与生词本 (看剧学英语)
 // @namespace    https://github.com/CaptionNoChinese
-// @version      3.2.0
+// @version      3.2.1
 // @description  中文字幕遮罩、单键静默记录、按集整理备注，以及 JSON、Markdown 和 HTML 导出。
 // @author       black-customer
 // @homepageURL  https://github.com/black-customer/CaptionNoChinese
@@ -13,6 +13,9 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_xmlhttpRequest
+// @grant        GM.setValue
+// @grant        GM.getValue
+// @grant        GM.xmlHttpRequest
 // @connect      127.0.0.1
 // @connect      localhost
 // @run-at       document-start
@@ -1824,9 +1827,14 @@
     ]));
   }
   function createConfigStore(options = {}) {
-    const gmGet = options.gmGet;
-    const gmSet = options.gmSet;
+    const gmGet = options.gmGet ?? options.gmGetAsync;
+    const gmSet = options.gmSet ?? options.gmSetAsync;
+    const asyncRead = !options.gmGet && typeof options.gmGetAsync === "function";
+    const asyncWrite = !options.gmSet && typeof options.gmSetAsync === "function";
     const useGM = typeof gmGet === "function" || typeof gmSet === "function";
+    const cache = /* @__PURE__ */ new Map();
+    const loading = /* @__PURE__ */ new Map();
+    let writes = Promise.resolve();
     let disposed = false;
     function checkOpen() {
       if (disposed) throw new Error("设置存储已关闭");
@@ -1852,6 +1860,7 @@
     }
     function read(key) {
       if (!useGM) return localRead(key);
+      if (asyncRead) return cache.get(key) ?? null;
       try {
         if (typeof gmGet !== "function") return null;
         const value = gmGet(key, null);
@@ -1864,6 +1873,30 @@
       } catch {
         return null;
       }
+    }
+    function load(key, refresh = false) {
+      if (!asyncRead) return;
+      if (loading.has(key)) return loading.get(key);
+      if (!refresh && cache.has(key)) return;
+      const task = Promise.resolve().then(() => gmGet(key, null)).then((value) => {
+        if (!disposed) cache.set(key, parse(value));
+      }, () => {
+        if (!disposed && key === SYNC_KEY) cache.delete(key);
+      }).finally(() => loading.delete(key));
+      loading.set(key, task);
+      return task;
+    }
+    function serialize(task) {
+      const result = writes.then(task);
+      writes = result.catch(() => {
+      });
+      return result;
+    }
+    function ready(seriesId) {
+      return Promise.all([load(LEGACY_KEY2), load(GLOBAL_KEY), load(seriesKey(seriesId))]);
+    }
+    function readySync() {
+      if (asyncRead) return serialize(() => load(SYNC_KEY, true));
     }
     function legacy() {
       return read(LEGACY_KEY2) || (useGM ? localRead(LEGACY_KEY2) : null) || {};
@@ -1882,25 +1915,33 @@
       const geometry = onlyGeometry(normalize({ ...legacyGlobal, ...legacySeries, ...read(key) }));
       return { ...DEFAULTS, ...global, ...geometry };
     }
+    function writeError(error) {
+      if (error?.name === "QuotaExceededError") return new Error("设置保存失败：浏览器存储空间不足");
+      return new Error(`设置保存失败${error?.message ? `：${error.message}` : ""}`);
+    }
     function write(key, value) {
+      const failed = (error) => {
+        if (key === SYNC_KEY) throw new Error("配对无法保存，请在脚本管理器中检查存储权限。");
+        throw writeError(error);
+      };
+      const cacheWritten = () => {
+        if (asyncRead && !disposed) cache.set(key, value);
+      };
       try {
+        checkOpen();
         const serialized = JSON.stringify(value);
         if (useGM) {
           if (typeof gmSet !== "function") throw new Error("GM 设置写入接口不可用");
           const result = gmSet(key, serialized);
-          if (result && typeof result.then === "function") {
-            Promise.resolve(result).catch(() => {
-            });
-            throw new Error("请使用同步 GM_setValue 接口保存设置");
-          }
+          if (result?.then) return Promise.resolve(result).then(cacheWritten, failed);
+          cacheWritten();
         } else {
           const storage = local();
           if (!storage || typeof storage.setItem !== "function") throw new Error("当前浏览器无法保存设置");
           storage.setItem(key, serialized);
         }
       } catch (error) {
-        if (error?.name === "QuotaExceededError") throw new Error("设置保存失败：浏览器存储空间不足");
-        throw new Error(`设置保存失败${error?.message ? `：${error.message}` : ""}`);
+        failed(error);
       }
     }
     function patch(seriesId, changes) {
@@ -1934,14 +1975,24 @@
           accepted[key] = value;
         }
       }
+      if (asyncRead || asyncWrite) {
+        return serialize(async () => {
+          await ready(seriesId);
+          return applyPatch(seriesId, accepted);
+        });
+      }
+      return applyPatch(seriesId, accepted);
+    }
+    function applyPatch(seriesId, accepted) {
       const current = get(seriesId);
       const merged = { ...current, ...accepted };
       if (accepted.shortcuts) merged.shortcuts = { ...current.shortcuts, ...accepted.shortcuts };
       const result = normalize(merged);
       const keys = Object.keys(accepted);
-      if (keys.some((key) => GEOMETRY.has(key))) write(seriesKey(seriesId), onlyGeometry(result));
-      if (keys.some((key) => !GEOMETRY.has(key))) write(GLOBAL_KEY, onlyGlobal(result));
-      return result;
+      const saveGlobal = () => keys.some((key) => !GEOMETRY.has(key)) ? write(GLOBAL_KEY, onlyGlobal(result)) : void 0;
+      const geometryWrite = keys.some((key) => GEOMETRY.has(key)) ? write(seriesKey(seriesId), onlyGeometry(result)) : void 0;
+      const lastWrite = geometryWrite?.then ? geometryWrite.then(saveGlobal) : saveGlobal();
+      return lastWrite?.then ? lastWrite.then(() => result) : result;
     }
     function reset(seriesId) {
       return patch(seriesId, onlyGeometry(DEFAULTS));
@@ -1953,21 +2004,24 @@
       checkOpen();
       const stored = useGM && read(SYNC_KEY);
       return {
-        base: stored?.base || DEFAULT_SYNC_BASE,
-        token: stored?.token || "",
+        base: typeof stored?.base === "string" && stored.base ? stored.base : DEFAULT_SYNC_BASE,
+        token: typeof stored?.token === "string" ? stored.token : "",
         auto: stored?.auto === true
       };
     }
     function setSync({ base, token, auto }) {
       checkOpen();
       if (typeof gmGet !== "function" || typeof gmSet !== "function") {
-        throw new Error("当前环境不能安全保存配对，请使用 JSON 备份");
+        throw new Error("配对需要 GM_getValue / GM.getValue 与 GM_setValue / GM.setValue 权限。");
       }
       const value = { base, token, auto: auto === true };
-      write(SYNC_KEY, value);
-      return value;
+      const save = () => {
+        const written = write(SYNC_KEY, value);
+        return written?.then ? written.then(() => value) : value;
+      };
+      return asyncRead || asyncWrite ? serialize(save) : save();
     }
-    return { get, patch, reset, dispose, getSync, setSync };
+    return { get, patch, reset, dispose, ready, readySync, getSync, setSync };
   }
 
   // src/editable.js
@@ -2169,7 +2223,7 @@
     player,
     notify = () => {
     },
-    version = "3.2.0",
+    version = "3.2.1",
     onChange = () => {
     },
     onOpen,
@@ -2759,14 +2813,27 @@
       throw new Error("本机端口无效");
     }
   }
+  function normalizePairToken(value) {
+    const token = String(value ?? "").trim();
+    if (!token) throw new Error("请粘贴 Fluent 的连接口令或配对码");
+    if (!/^[\w-]{1,128}$/.test(token)) throw new Error("配对码格式无效，请从 Fluent 重新复制");
+    return token;
+  }
+  function parseSyncCode(raw, base = DEFAULT_SYNC_BASE) {
+    const value = String(raw).trim();
+    const separator = value.indexOf("#");
+    if (separator === -1) return { base: normalizeSyncBase(base), token: normalizePairToken(value) };
+    return {
+      base: normalizeSyncBase(value.slice(0, separator)),
+      token: normalizePairToken(value.slice(separator + 1))
+    };
+  }
   function createSync({ repo, read, request }) {
     let pending = Promise.resolve();
     let catchingUp = null;
     let catchUpRequested = false;
     function pairing(draft = read()) {
-      const token = draft?.token?.trim();
-      if (!token) throw new Error("请在设置中填写配对码，或使用 JSON 备份");
-      if (!/^[\w-]{1,128}$/.test(token)) throw new Error("配对码格式无效");
+      const token = normalizePairToken(draft?.token);
       return { base: normalizeSyncBase(draft.base), token, auto: draft.auto === true };
     }
     async function pairingScope({ base, token }) {
@@ -2774,45 +2841,70 @@
       return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
     }
     function send({ base, token }, endpoint, notes) {
-      if (typeof request !== "function") throw new Error("脚本管理器未提供本机连接接口");
+      if (typeof request !== "function") throw new Error("缺少 GM_xmlhttpRequest / GM.xmlHttpRequest 权限");
       const url = base + "/api/captures/scenes/" + endpoint;
       const headers = { "X-Scene-Sync-Token": token };
       if (notes) headers["Content-Type"] = "application/json";
       return new Promise((resolve, reject) => {
-        const failed = () => reject(new Error("无法连接桌面端，请确认服务已启动后重试"));
-        request({
-          method: notes ? "POST" : "GET",
-          url,
-          headers,
-          timeout: endpoint === "ping" ? 2e3 : 8e3,
-          redirect: "error",
-          anonymous: true,
-          data: notes ? JSON.stringify({ notes }) : void 0,
-          onerror: failed,
-          ontimeout: failed,
-          onabort: failed,
-          onload(response) {
-            if (response.finalUrl && response.finalUrl !== url) {
-              reject(new Error("本机连接返回了意外响应"));
-              return;
-            }
-            if (response.status === 403) {
-              reject(new Error("配对码无效，请重新配对"));
-              return;
-            }
-            if (response.status !== 200) {
-              const error = new Error("桌面端拒绝了此请求");
-              error.status = response.status;
-              reject(error);
-              return;
-            }
-            try {
-              resolve(JSON.parse(response.responseText));
-            } catch (error) {
-              reject(new Error("本机连接返回了意外响应", { cause: error }));
-            }
+        let handle;
+        const timeout = endpoint === "ping" ? 2e3 : 8e3;
+        const timer = setTimeout(() => {
+          failed();
+          try {
+            handle?.abort?.();
+          } catch {
           }
-        });
+        }, timeout);
+        function failed() {
+          clearTimeout(timer);
+          reject(new Error("无法连接本机 Fluent，请先启动 Fluent，再测试连接"));
+        }
+        function loaded(response) {
+          clearTimeout(timer);
+          if (!response) {
+            failed();
+            return;
+          }
+          if (response.finalUrl && response.finalUrl !== url) {
+            reject(new Error("本机连接返回了意外响应"));
+            return;
+          }
+          if (response.status === 403) {
+            reject(new Error("Fluent 拒绝配对，请确认配对码和服务版本"));
+            return;
+          }
+          if (response.status !== 200) {
+            const error = new Error("桌面端拒绝了此请求");
+            error.status = response.status;
+            reject(error);
+            return;
+          }
+          try {
+            resolve(JSON.parse(response.responseText));
+          } catch (error) {
+            reject(new Error("本机连接返回了意外响应", { cause: error }));
+          }
+        }
+        try {
+          handle = request({
+            method: notes ? "POST" : "GET",
+            url,
+            headers,
+            timeout,
+            redirect: "error",
+            anonymous: true,
+            data: notes ? JSON.stringify({ notes }) : void 0,
+            onerror: failed,
+            ontimeout: failed,
+            onabort: failed,
+            onload: loaded
+          });
+          if (handle?.then) Promise.resolve(handle).then((response) => {
+            if (response?.status !== void 0) loaded(response);
+          }, failed);
+        } catch {
+          failed();
+        }
       });
     }
     async function probe(options) {
@@ -2902,13 +2994,13 @@
   }
 
   // src/app.css
-  var app_default = '.bcm-root, .bcm-theme {\n  --bcm-bg: #ffffff;\n  --bcm-subtle: #f7f8fa;\n  --bcm-hover: #f0f2f5;\n  --bcm-line: #e5e7eb;\n  --bcm-line-strong: #d1d5db;\n  --bcm-text: #111827;\n  --bcm-muted: #6b7280;\n  --bcm-primary: #18181b;\n  --bcm-primary-hover: #27272a;\n  --bcm-primary-ink: #ffffff;\n  --bcm-focus: #2563eb;\n  --bcm-danger: #b91c1c;\n  --bcm-danger-bg: #fef2f2;\n  --bcm-shadow: 0 12px 32px rgb(15 23 42 / 10%), 0 2px 6px rgb(15 23 42 / 5%);\n  --bcm-dock-right: 176px;\n  color-scheme: light;\n}\n\n.bcm-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  pointer-events: none;\n  color: var(--bcm-text);\n  font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n  text-align: start;\n}\n\n.bcm-root [hidden], .bcm-dock [hidden], .bcm-dock[hidden], .bcm-mask[hidden] { display: none !important; }\n.bcm-root *, .bcm-dock, .bcm-dock *, .bcm-mask * { box-sizing: border-box; }\n.bcm-root :focus-visible, .bcm-theme :focus-visible { outline: 2px solid var(--bcm-focus); outline-offset: 2px; }\n.bcm-root button, .bcm-root input, .bcm-root select, .bcm-root textarea, .bcm-theme button { font: inherit; }\n.bcm-root ::selection { background: #dbeafe; color: var(--bcm-text); }\n.bcm-root button:disabled { opacity: .55; cursor: default; }\n.bcm-root .bcm-notebook { z-index: 10; }\n.bcm-root .bcm-panel { z-index: 20; }\n.bcm-root .bcm-notification { z-index: 30; }\n\n.bcm-mask {\n  position: absolute !important;\n  z-index: 25 !important;\n  box-sizing: border-box !important;\n  user-select: none;\n  touch-action: none;\n  cursor: pointer;\n  pointer-events: auto;\n  background: transparent;\n  backdrop-filter: blur(var(--bcm-blur, 14px));\n  -webkit-backdrop-filter: blur(var(--bcm-blur, 14px));\n  mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  mask-composite: intersect;\n  -webkit-mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  -webkit-mask-composite: source-in;\n}\n\n.bcm-mask.bcm-solid { background: var(--bcm-primary); backdrop-filter: none; -webkit-backdrop-filter: none; }\n.bcm-mask:not(.bcm-edit):not(.bcm-wheeling):hover, .bcm-mask.bcm-peek:not(.bcm-edit):not(.bcm-wheeling) {\n  background: transparent;\n  backdrop-filter: none;\n  -webkit-backdrop-filter: none;\n  mask-image: none;\n  -webkit-mask-image: none;\n}\n\n.bcm-mask.bcm-edit, .bcm-mask.bcm-wheeling {\n  mask-image: none;\n  -webkit-mask-image: none;\n  outline: 1.5px solid var(--bcm-focus);\n  background: rgb(255 255 255 / 18%);\n  backdrop-filter: blur(3px);\n  cursor: move;\n}\n\n.bcm-mask .bcm-mask-tools {\n  position: absolute;\n  bottom: calc(100% + 8px);\n  right: 0;\n  display: none;\n  align-items: center;\n  gap: 8px;\n  width: max-content;\n  padding: 4px 6px 4px 10px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 8px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n}\n\n.bcm-mask.bcm-edit .bcm-mask-tools { display: flex; }\n.bcm-mask-tools button, .bcm-dock button {\n  appearance: none;\n  margin: 0;\n  min-height: 30px;\n  padding: 5px 8px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: inherit;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.bcm-mask-tools button { background: var(--bcm-subtle); }\n.bcm-dock button:hover, .bcm-mask-tools button:hover, .bcm-dock button[aria-pressed="true"] { background: var(--bcm-hover); }\n.bcm-handle {\n  display: none;\n  position: absolute;\n  width: 12px;\n  height: 12px;\n  background: var(--bcm-bg);\n  border: 1px solid var(--bcm-primary);\n  border-radius: 4px;\n}\n.bcm-edit .bcm-handle { display: block; }\n.bcm-handle[data-handle="n"] { top: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="s"] { bottom: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="e"] { right: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="w"] { left: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="nw"] { top: -6px; left: -6px; cursor: nwse-resize; }\n.bcm-handle[data-handle="ne"] { top: -6px; right: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="sw"] { bottom: -6px; left: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="se"] { bottom: -6px; right: -6px; cursor: nwse-resize; }\n\n.bcm-dock {\n  position: absolute;\n  top: 12px;\n  right: var(--bcm-dock-right, 176px);\n  z-index: 100;\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 2px;\n  max-width: calc(100% - 24px);\n  padding: 4px 6px;\n  border: 1px solid rgb(15 23 42 / 8%);\n  border-radius: 10px;\n  background: rgb(255 255 255 / 92%);\n  color: var(--bcm-primary);\n  backdrop-filter: blur(12px);\n  box-shadow: 0 4px 14px rgb(15 23 42 / 10%);\n  font: 12px/1.4 system-ui, "Microsoft YaHei", sans-serif;\n  font-variant-numeric: tabular-nums;\n  transition: opacity .2s ease;\n  pointer-events: auto;\n}\n.bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }\n.bcm-dock .bcm-version-button { color: var(--bcm-muted); }\n.bcm-sync-controls {\n  display: inline-flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 4px 8px;\n  font-size: 12px;\n}\n.bcm-dock .bcm-sync-controls { padding-inline: 6px 2px; }\n.bcm-sync-badge {\n  padding: 2px 6px;\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  color: var(--bcm-muted);\n  white-space: nowrap;\n}\n.bcm-sync-link { color: var(--bcm-text); text-decoration: underline; text-underline-offset: 2px; }\n\n.bcm-notification {\n  position: absolute;\n  top: 16px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: min(620px, var(--bcm-toast-max-width, calc(100% - 32px)));\n  padding: 8px 14px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 20px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  overflow-wrap: anywhere;\n  pointer-events: none;\n}\n.bcm-notification[data-kind="success"] { font-size: 13px; font-variant-numeric: tabular-nums; }\n.bcm-notification[data-kind="error"] { color: var(--bcm-danger); }\n\n.bcm-panel {\n  position: absolute;\n  top: 14px;\n  right: 14px;\n  width: min(414px, calc(100% - 28px));\n  max-height: calc(100% - 28px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 22px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 14px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  pointer-events: auto;\n}\n.bcm-panel h2 { margin: 0 0 8px; font-size: 21px; font-weight: 700; }\n.bcm-panel p { margin: 8px 0 16px; color: var(--bcm-muted); }\n.bcm-panel form > label {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 142px);\n  align-items: center;\n  gap: 8px;\n  margin: 10px 0;\n}\n.bcm-panel input, .bcm-panel select {\n  width: 100%;\n  min-width: 0;\n  min-height: 36px;\n  margin: 0;\n  padding: 6px 8px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n}\n.bcm-panel button {\n  min-height: 34px;\n  margin: 0;\n  padding: 6px 11px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  cursor: pointer;\n}\n.bcm-panel button:hover { background: var(--bcm-hover); }\n.bcm-panel .bcm-primary {\n  border-color: var(--bcm-primary);\n  background: var(--bcm-primary);\n  color: var(--bcm-primary-ink);\n}\n.bcm-panel .bcm-primary:hover { background: var(--bcm-primary-hover); }\n.bcm-panel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }\n\n.bcm-shortcut-section {\n  min-width: 0;\n  margin: 20px 0 0;\n  padding: 12px 0 0;\n  border: 0;\n  border-top: 1px solid var(--bcm-line);\n}\n.bcm-shortcut-section legend { padding: 0 8px 0 0; font-size: 15px; font-weight: 650; }\n.bcm-shortcut-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }\n.bcm-panel .bcm-shortcut-hint { margin: 0; font-size: 12px; }\n.bcm-panel .bcm-shortcut-reset, .bcm-panel .bcm-shortcut-clear { padding-inline: 8px; font-size: 12px; }\n.bcm-shortcut-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 176px);\n  align-items: center;\n  gap: 8px;\n  margin: 8px 0;\n}\n.bcm-shortcut-label { font-size: 13px; overflow-wrap: anywhere; }\n.bcm-shortcut-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; }\n.bcm-panel .bcm-shortcut-input, .bcm-panel kbd {\n  background: var(--bcm-subtle);\n  font: 12px/1.5 ui-monospace, Consolas, "Microsoft YaHei", monospace;\n  text-align: center;\n}\n.bcm-panel .bcm-shortcut-input { cursor: pointer; }\n.bcm-panel .bcm-shortcut-input[data-recording="true"] { border-color: var(--bcm-focus); background: var(--bcm-bg); }\n.bcm-panel kbd { display: inline-block; padding: 2px 6px; border: 1px solid var(--bcm-line); border-radius: 4px; }\n.bcm-panel dl {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);\n  align-items: baseline;\n  gap: 10px 8px;\n  margin: 12px 0 16px;\n  padding: 12px 0;\n  border-block: 1px solid var(--bcm-line);\n}\n.bcm-panel dt { font-weight: 600; }\n.bcm-panel dd { margin: 0; color: var(--bcm-muted); }\n\n@media (max-width: 640px) {\n  .bcm-dock { top: 48px; right: 12px; flex-wrap: wrap; }\n}\n@media (max-width: 440px) {\n  .bcm-panel { padding: 16px; }\n  .bcm-shortcut-row { grid-template-columns: minmax(0, 1fr) minmax(0, 55%); }\n}\n@media (prefers-reduced-motion: reduce) { .bcm-dock { transition: none; } }\n';
+  var app_default = '.bcm-root, .bcm-theme {\n  --bcm-bg: #ffffff;\n  --bcm-subtle: #f7f8fa;\n  --bcm-hover: #f0f2f5;\n  --bcm-line: #e5e7eb;\n  --bcm-line-strong: #d1d5db;\n  --bcm-text: #111827;\n  --bcm-muted: #6b7280;\n  --bcm-primary: #18181b;\n  --bcm-primary-hover: #27272a;\n  --bcm-primary-ink: #ffffff;\n  --bcm-focus: #2563eb;\n  --bcm-danger: #b91c1c;\n  --bcm-danger-bg: #fef2f2;\n  --bcm-shadow: 0 12px 32px rgb(15 23 42 / 10%), 0 2px 6px rgb(15 23 42 / 5%);\n  --bcm-dock-right: 176px;\n  color-scheme: light;\n}\n\n.bcm-root {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  pointer-events: none;\n  color: var(--bcm-text);\n  font: 14px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n  text-align: start;\n}\n\n.bcm-root [hidden], .bcm-dock [hidden], .bcm-dock[hidden], .bcm-mask[hidden] { display: none !important; }\n.bcm-root *, .bcm-dock, .bcm-dock *, .bcm-mask * { box-sizing: border-box; }\n.bcm-root :focus-visible, .bcm-theme :focus-visible { outline: 2px solid var(--bcm-focus); outline-offset: 2px; }\n.bcm-root button, .bcm-root input, .bcm-root select, .bcm-root textarea, .bcm-theme button { font: inherit; }\n.bcm-root ::selection { background: #dbeafe; color: var(--bcm-text); }\n.bcm-root button:disabled { opacity: .55; cursor: default; }\n.bcm-root .bcm-notebook { z-index: 10; }\n.bcm-root .bcm-panel { z-index: 20; }\n.bcm-root .bcm-notification { z-index: 30; }\n\n.bcm-mask {\n  position: absolute !important;\n  z-index: 25 !important;\n  box-sizing: border-box !important;\n  user-select: none;\n  touch-action: none;\n  cursor: pointer;\n  pointer-events: auto;\n  background: transparent;\n  backdrop-filter: blur(var(--bcm-blur, 14px));\n  -webkit-backdrop-filter: blur(var(--bcm-blur, 14px));\n  mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  mask-composite: intersect;\n  -webkit-mask-image: linear-gradient(to right, transparent, #000 5%, #000 95%, transparent),\n    linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);\n  -webkit-mask-composite: source-in;\n}\n\n.bcm-mask.bcm-solid { background: var(--bcm-primary); backdrop-filter: none; -webkit-backdrop-filter: none; }\n.bcm-mask:not(.bcm-edit):not(.bcm-wheeling):hover, .bcm-mask.bcm-peek:not(.bcm-edit):not(.bcm-wheeling) {\n  background: transparent;\n  backdrop-filter: none;\n  -webkit-backdrop-filter: none;\n  mask-image: none;\n  -webkit-mask-image: none;\n}\n\n.bcm-mask.bcm-edit, .bcm-mask.bcm-wheeling {\n  mask-image: none;\n  -webkit-mask-image: none;\n  outline: 1.5px solid var(--bcm-focus);\n  background: rgb(255 255 255 / 18%);\n  backdrop-filter: blur(3px);\n  cursor: move;\n}\n\n.bcm-mask .bcm-mask-tools {\n  position: absolute;\n  bottom: calc(100% + 8px);\n  right: 0;\n  display: none;\n  align-items: center;\n  gap: 8px;\n  width: max-content;\n  padding: 4px 6px 4px 10px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 8px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  font: 12px/1.5 system-ui, "Microsoft YaHei", sans-serif;\n}\n\n.bcm-mask.bcm-edit .bcm-mask-tools { display: flex; }\n.bcm-mask-tools button, .bcm-dock button {\n  appearance: none;\n  margin: 0;\n  min-height: 30px;\n  padding: 5px 8px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: inherit;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.bcm-mask-tools button { background: var(--bcm-subtle); }\n.bcm-dock button:hover, .bcm-mask-tools button:hover, .bcm-dock button[aria-pressed="true"] { background: var(--bcm-hover); }\n.bcm-handle {\n  display: none;\n  position: absolute;\n  width: 12px;\n  height: 12px;\n  background: var(--bcm-bg);\n  border: 1px solid var(--bcm-primary);\n  border-radius: 4px;\n}\n.bcm-edit .bcm-handle { display: block; }\n.bcm-handle[data-handle="n"] { top: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="s"] { bottom: -6px; left: calc(50% - 6px); cursor: ns-resize; }\n.bcm-handle[data-handle="e"] { right: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="w"] { left: -6px; top: calc(50% - 6px); cursor: ew-resize; }\n.bcm-handle[data-handle="nw"] { top: -6px; left: -6px; cursor: nwse-resize; }\n.bcm-handle[data-handle="ne"] { top: -6px; right: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="sw"] { bottom: -6px; left: -6px; cursor: nesw-resize; }\n.bcm-handle[data-handle="se"] { bottom: -6px; right: -6px; cursor: nwse-resize; }\n\n.bcm-dock {\n  position: absolute;\n  top: 12px;\n  right: var(--bcm-dock-right, 176px);\n  z-index: 100;\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 2px;\n  max-width: calc(100% - 24px);\n  padding: 4px 6px;\n  border: 1px solid rgb(15 23 42 / 8%);\n  border-radius: 10px;\n  background: rgb(255 255 255 / 92%);\n  color: var(--bcm-primary);\n  backdrop-filter: blur(12px);\n  box-shadow: 0 4px 14px rgb(15 23 42 / 10%);\n  font: 12px/1.4 system-ui, "Microsoft YaHei", sans-serif;\n  font-variant-numeric: tabular-nums;\n  transition: opacity .2s ease;\n  pointer-events: auto;\n}\n.bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }\n.bcm-dock .bcm-version-button { color: var(--bcm-muted); }\n.bcm-dock .bcm-connect-button { background: var(--bcm-subtle); }\n.bcm-dock .bcm-connect-button:hover { background: var(--bcm-hover); }\n.bcm-sync-controls {\n  display: inline-flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 4px 8px;\n  font-size: 12px;\n}\n.bcm-dock .bcm-sync-controls { padding-inline: 6px 2px; }\n.bcm-sync-badge {\n  padding: 2px 6px;\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  color: var(--bcm-muted);\n  white-space: nowrap;\n}\n.bcm-sync-link { color: var(--bcm-text); text-decoration: underline; text-underline-offset: 2px; }\n\n.bcm-notification {\n  position: absolute;\n  top: 16px;\n  left: 50%;\n  transform: translateX(-50%);\n  width: max-content;\n  max-width: min(620px, var(--bcm-toast-max-width, calc(100% - 32px)));\n  padding: 8px 14px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 20px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  overflow-wrap: anywhere;\n  pointer-events: none;\n}\n.bcm-notification[data-kind="success"] { font-size: 13px; font-variant-numeric: tabular-nums; }\n.bcm-notification[data-kind="error"] { color: var(--bcm-danger); }\n\n.bcm-panel {\n  position: absolute;\n  top: 14px;\n  right: 14px;\n  width: min(414px, calc(100% - 28px));\n  max-height: calc(100% - 28px);\n  overflow: auto;\n  overscroll-behavior: contain;\n  padding: 22px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 14px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: var(--bcm-shadow);\n  pointer-events: auto;\n}\n.bcm-panel h2 { margin: 0 0 8px; font-size: 21px; font-weight: 700; }\n.bcm-panel p { margin: 8px 0 16px; color: var(--bcm-muted); }\n.bcm-panel form > label {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 142px);\n  align-items: center;\n  gap: 8px;\n  margin: 10px 0;\n}\n.bcm-panel input:not([type="checkbox"]), .bcm-panel select {\n  width: 100%;\n  min-width: 0;\n  min-height: 36px;\n  margin: 0;\n  padding: 6px 8px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n}\n.bcm-panel button {\n  min-height: 34px;\n  margin: 0;\n  padding: 6px 11px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  cursor: pointer;\n}\n.bcm-panel button:hover { background: var(--bcm-hover); }\n.bcm-panel .bcm-primary {\n  border-color: var(--bcm-primary);\n  background: var(--bcm-primary);\n  color: var(--bcm-primary-ink);\n}\n.bcm-panel .bcm-primary:hover { background: var(--bcm-primary-hover); }\n.bcm-panel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }\n\n.bcm-shortcut-section {\n  min-width: 0;\n  margin: 20px 0 0;\n  padding: 12px 0 0;\n  border: 0;\n  border-top: 1px solid var(--bcm-line);\n}\n.bcm-shortcut-section legend { padding: 0 8px 0 0; font-size: 15px; font-weight: 650; }\n.bcm-shortcut-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }\n.bcm-panel .bcm-shortcut-hint { margin: 0; font-size: 12px; }\n.bcm-pairing { margin-top: 12px; }\n.bcm-pairing > * + * { margin-top: 8px; }\n.bcm-pairing-field { display: grid; gap: 4px; }\n.bcm-pairing .bcm-panel-actions { margin-top: 8px; }\n.bcm-panel .bcm-pairing-diagnostic,\n.bcm-panel .bcm-pairing-status { margin: 6px 0; font-size: 12px; overflow-wrap: anywhere; }\n.bcm-panel .bcm-pairing-status:empty { margin: 0; }\n.bcm-panel .bcm-pairing-diagnostic,\n.bcm-panel .bcm-pairing-status[data-state="error"] { color: var(--bcm-danger); }\n.bcm-panel .bcm-pairing-status[data-state="success"] { color: #166534; }\n.bcm-checkbox-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  min-height: 34px;\n}\n.bcm-panel .bcm-checkbox-row input {\n  appearance: auto;\n  width: 18px;\n  height: 18px;\n  margin: 0;\n  flex: none;\n  accent-color: var(--bcm-focus);\n}\n.bcm-panel .bcm-shortcut-reset, .bcm-panel .bcm-shortcut-clear { padding-inline: 8px; font-size: 12px; }\n.bcm-shortcut-row {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 176px);\n  align-items: center;\n  gap: 8px;\n  margin: 8px 0;\n}\n.bcm-shortcut-label { font-size: 13px; overflow-wrap: anywhere; }\n.bcm-shortcut-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; }\n.bcm-panel .bcm-shortcut-input, .bcm-panel kbd {\n  background: var(--bcm-subtle);\n  font: 12px/1.5 ui-monospace, Consolas, "Microsoft YaHei", monospace;\n  text-align: center;\n}\n.bcm-panel .bcm-shortcut-input { cursor: pointer; }\n.bcm-panel .bcm-shortcut-input[data-recording="true"] { border-color: var(--bcm-focus); background: var(--bcm-bg); }\n.bcm-panel kbd { display: inline-block; padding: 2px 6px; border: 1px solid var(--bcm-line); border-radius: 4px; }\n.bcm-panel dl {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);\n  align-items: baseline;\n  gap: 10px 8px;\n  margin: 12px 0 16px;\n  padding: 12px 0;\n  border-block: 1px solid var(--bcm-line);\n}\n.bcm-panel dt { font-weight: 600; }\n.bcm-panel dd { margin: 0; color: var(--bcm-muted); }\n\n@media (max-width: 640px) {\n  .bcm-dock { top: 48px; right: 12px; flex-wrap: wrap; }\n}\n@media (max-width: 440px) {\n  .bcm-panel { padding: 16px; }\n  .bcm-shortcut-row { grid-template-columns: minmax(0, 1fr) minmax(0, 55%); }\n  .bcm-pairing .bcm-panel-actions .bcm-primary { flex-basis: 100%; }\n}\n@media (prefers-reduced-motion: reduce) { .bcm-dock { transition: none; } }\n';
 
   // src/notebook.css
   var notebook_default = ".bcm-notebook {\n  position: absolute;\n  inset-block: 0;\n  inset-inline-end: 0;\n  display: flex;\n  flex-direction: column;\n  box-sizing: border-box;\n  width: min(432px, 100%);\n  overflow: hidden;\n  border-inline-start: 1px solid var(--bcm-line);\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: -12px 0 32px rgb(15 23 42 / 10%);\n  pointer-events: auto;\n}\n.bcm-notebook:focus { outline: none; }\n.bcm-notebook h2, .bcm-notebook h3, .bcm-notebook p { margin: 0; padding: 0; }\n.bcm-notebook-header {\n  flex: none;\n  padding: 18px 18px 16px;\n  border-block-end: 1px solid var(--bcm-line);\n  background: var(--bcm-bg);\n}\n.bcm-heading-row, .bcm-header-tools, .bcm-toolbar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.bcm-notebook .bcm-notebook-title {\n  margin-inline-end: auto;\n  font-size: 21px;\n  line-height: 1.3;\n  font-weight: 700;\n}\n.bcm-notebook .bcm-subtitle { margin-block: 4px 14px; color: var(--bcm-muted); }\n.bcm-notebook .bcm-button {\n  appearance: none;\n  min-height: 34px;\n  max-width: 100%;\n  margin: 0;\n  padding: 6px 8px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  font-size: 13px;\n  line-height: 1.35;\n  text-align: center;\n  overflow-wrap: anywhere;\n  cursor: pointer;\n  touch-action: manipulation;\n}\n.bcm-notebook .bcm-button:hover:not(:disabled) { background: var(--bcm-hover); }\n.bcm-notebook .bcm-button-primary {\n  border-color: var(--bcm-primary);\n  background: var(--bcm-primary);\n  color: var(--bcm-primary-ink);\n  font-weight: 600;\n}\n.bcm-notebook .bcm-button-primary:hover:not(:disabled) { background: var(--bcm-primary-hover); }\n.bcm-notebook .bcm-button-quiet { background: transparent; border-color: transparent; }\n.bcm-notebook .bcm-delete { color: var(--bcm-muted); }\n.bcm-notebook .bcm-delete:hover:not(:disabled) { color: var(--bcm-danger); background: var(--bcm-danger-bg); }\n\n.bcm-notebook-scroll {\n  flex: 1;\n  min-height: 0;\n  overflow: auto;\n  overscroll-behavior: contain;\n  scrollbar-color: var(--bcm-line-strong) var(--bcm-bg);\n  scrollbar-width: thin;\n}\n.bcm-filters { display: grid; gap: 8px; padding: 16px 18px 12px; }\n.bcm-field { display: grid; gap: 6px; min-width: 0; }\n.bcm-label { color: var(--bcm-muted); font-size: 12px; line-height: 1.4; }\n.bcm-filter-row { display: grid; grid-template-columns: minmax(0, 132px) minmax(0, 1fr); gap: 8px; }\n.bcm-notebook .bcm-input, .bcm-notebook .bcm-select {\n  appearance: auto;\n  display: block;\n  width: 100%;\n  min-width: 0;\n  min-height: 38px;\n  margin: 0;\n  padding: 7px 9px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 7px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n}\n.bcm-notebook .bcm-input::placeholder { color: var(--bcm-muted); opacity: 1; }\n.bcm-notebook textarea.bcm-input { min-height: 66px; resize: vertical; overflow-wrap: anywhere; background: var(--bcm-subtle); }\n.bcm-notebook textarea.bcm-input:focus { background: var(--bcm-bg); }\n.bcm-result-summary, .bcm-page-label, .bcm-save-state {\n  color: var(--bcm-muted);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n}\n.bcm-notices, .bcm-undo, .bcm-import-preview {\n  margin: 0 18px 12px;\n  padding: 10px 12px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  overflow-wrap: anywhere;\n}\n.bcm-notices, .bcm-undo { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }\n.bcm-notices > span, .bcm-undo > span { flex: 1 1 180px; }\n.bcm-notice-error { color: var(--bcm-danger); background: var(--bcm-danger-bg); }\n.bcm-notebook .bcm-import-preview h3 { font-size: 15px; margin-block-end: 6px; }\n.bcm-notebook .bcm-import-preview p { margin-block-end: 10px; }\n\n.bcm-note-list { padding-inline: 18px; }\n.bcm-note {\n  display: grid;\n  min-width: 0;\n  gap: 10px;\n  padding-block: 16px 18px;\n  border-block-start: 1px solid var(--bcm-line);\n}\n.bcm-meta-tags { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }\n.bcm-tag-series, .bcm-tag-episode {\n  max-width: 100%;\n  padding: 3px 8px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 14px;\n  background: var(--bcm-subtle);\n  color: #374151;\n  font-size: 12px;\n  overflow-wrap: anywhere;\n}\n.bcm-tag-series { font-weight: 600; }\n.bcm-tag-episode { background: var(--bcm-bg); }\n.bcm-image-placeholder {\n  display: grid;\n  place-items: center;\n  aspect-ratio: 16 / 9;\n  overflow: hidden;\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  color: var(--bcm-muted);\n  font-size: 13px;\n  text-align: center;\n}\n.bcm-note-image { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }\n.bcm-playback-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }\n.bcm-notebook .bcm-play-button { font-variant-numeric: tabular-nums; font-weight: 600; }\n.bcm-save-state { text-align: end; }\n.bcm-save-error { color: var(--bcm-danger); }\n.bcm-empty { padding: 26px 0; border-block-start: 1px solid var(--bcm-line); color: var(--bcm-muted); }\n.bcm-notebook .bcm-empty h3 { margin-block-end: 6px; color: var(--bcm-text); font-size: 16px; }\n.bcm-pagination {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n  padding: 12px 18px;\n  border-block-start: 1px solid var(--bcm-line);\n}\n.bcm-notebook .bcm-storage-note { padding: 12px 18px 18px; color: var(--bcm-muted); font-size: 12px; }\n\n@media (max-width: 440px) {\n  .bcm-notebook-header, .bcm-filters, .bcm-note-list, .bcm-pagination { padding-inline: 12px; }\n  .bcm-notebook-header .bcm-toolbar .bcm-button { padding-inline: 6px; font-size: 12px; }\n  .bcm-notices, .bcm-undo, .bcm-import-preview { margin-inline: 12px; }\n  .bcm-notebook .bcm-input, .bcm-notebook .bcm-select { font-size: 16px; }\n}\n@media (max-height: 420px) {\n  .bcm-notebook-header { padding-block: 8px; }\n  .bcm-notebook .bcm-subtitle { display: none; }\n  .bcm-notebook-header .bcm-toolbar { margin-block-start: 6px; }\n}\n@media (forced-colors: active) {\n  .bcm-notebook { border-color: CanvasText; }\n  .bcm-notebook .bcm-button { border-color: ButtonText; }\n}\n";
 
   // src/main.js
-  var VERSION = "3.2.0";
+  var VERSION = "3.2.1";
   var clamp = (n, low, high) => Math.max(low, Math.min(high, n));
   var BUTTON_LIKE = 'button, a[href], summary, [role="button"], [role="link"]';
   var SLIDER_LIKE = 'input[type="range"], [role="slider"]';
@@ -2949,20 +3041,25 @@
     }
     const gmGet = typeof GM_getValue === "function" ? GM_getValue : void 0;
     const gmSet = typeof GM_setValue === "function" ? GM_setValue : void 0;
-    const repo = createRepository({ localStorage: local, gmGet, gmSet });
-    const settings = createConfigStore({ localStorage: local, gmGet, gmSet, window });
-    const sync = createSync({
-      repo,
-      read: settings.getSync,
-      request: typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : void 0
-    });
+    const gm = typeof GM === "undefined" ? null : GM;
+    const gmGetAsync = typeof gm?.getValue === "function" ? gm.getValue.bind(gm) : void 0;
+    const gmSetAsync = typeof gm?.setValue === "function" ? gm.setValue.bind(gm) : void 0;
+    const request = typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : typeof gm?.xmlHttpRequest === "function" ? gm.xmlHttpRequest.bind(gm) : void 0;
+    const missingStorage = [
+      !(gmGet || gmGetAsync) && "GM_getValue / GM.getValue",
+      !(gmSet || gmSetAsync) && "GM_setValue / GM.setValue"
+    ].filter(Boolean);
+    const missingGrants = [...missingStorage, ...!request ? ["GM_xmlhttpRequest / GM.xmlHttpRequest"] : []];
+    const repo = createRepository({ localStorage: local, gmGet: gmGet ?? gmGetAsync });
+    const settings = createConfigStore({ localStorage: local, gmGet, gmSet, gmGetAsync, gmSetAsync });
+    const sync = createSync({ repo, read: settings.getSync, request });
     const player = createPlayerAdapter({ window, document });
     let snapshot = null, config, container, mask, dock, resizeObserver, mountAbort;
     let edit = false, peek = false, wheeling = false, captureBusy = false, initialized = false;
     let hideTimer, wheelTimer, saveTimer, toastTimer, frame, drag, configSeries;
     let countGeneration = 0, panelReturnFocus;
-    let syncGeneration = 0, syncView = null, dockSync = null;
-    let geometryDirty = false;
+    let syncGeneration = 0, syncView = null, dockSync = null, dockConnect = null;
+    let geometryDirty = false, enabledRevision = 0;
     const notification = el("div", "bcm-notification");
     notification.hidden = true;
     notification.setAttribute("role", "status");
@@ -3012,7 +3109,7 @@
       group.hidden = true;
       const badge = el("span", "bcm-sync-badge");
       badge.hidden = true;
-      const link = el("a", "bcm-sync-link", "打开 Fluent 开练 ↗");
+      const link = el("a", "bcm-sync-link", "打开 Fluent ↗");
       link.target = "_blank";
       link.rel = "noopener noreferrer";
       link.addEventListener("click", (event) => event.stopPropagation());
@@ -3037,10 +3134,15 @@
       syncView = status;
       renderSyncStatus(notebookSync);
       renderSyncStatus(dockSync);
+      if (dockConnect) dockConnect.hidden = Boolean(syncView);
     }
-    function catchUp() {
-      void refreshSyncStatus();
-      if (settings.getSync().auto && !document.hidden) void sync.syncPending().then(refreshSyncStatus);
+    async function catchUp() {
+      try {
+        await settings.readySync();
+        void refreshSyncStatus();
+        if (request && settings.getSync().auto && !document.hidden) await sync.syncPending().then(refreshSyncStatus);
+      } catch {
+      }
     }
     const panel = el("section", "bcm-panel");
     panel.hidden = true;
@@ -3049,7 +3151,11 @@
     function closePanel() {
       panel.hidden = true;
       panel.inert = true;
-      if (panelReturnFocus?.isConnected) panelReturnFocus.focus();
+      panel.replaceChildren();
+      if (panelReturnFocus?.isConnected) {
+        const target = panelReturnFocus.hidden ? dock?.querySelector('[data-action="version"]') : panelReturnFocus;
+        target?.focus();
+      }
       wakeDock();
     }
     function showPanel(title) {
@@ -3058,6 +3164,7 @@
       panel.setAttribute("aria-label", title);
       panel.hidden = false;
       panel.inert = false;
+      panel.scrollTop = 0;
       wakeDock();
     }
     function showHelp() {
@@ -3078,13 +3185,131 @@
       panel.append(done);
       done.focus();
     }
-    function showSettings() {
+    function pairingSettings() {
+      const section = el("fieldset", "bcm-shortcut-section bcm-pairing");
+      section.append(el("legend", "", "同步到本机 Fluent"));
+      const intro = el("p", "bcm-shortcut-hint", "从 Fluent 的「看剧采集」复制连接口令。");
+      const diagnostic = el("p", "bcm-pairing-diagnostic");
+      if (missingGrants.length) {
+        diagnostic.tabIndex = -1;
+        diagnostic.textContent = `未检测到脚本管理器权限（缺少 ${missingGrants.join("、")}）。请用 Tampermonkey 或 ScriptCat 安装完整 .user.js，确认脚本有权在 B 站运行后刷新页面。`;
+        section.append(diagnostic);
+      }
+      const codeInput = el("input");
+      codeInput.type = "password";
+      codeInput.autocomplete = "off";
+      codeInput.spellcheck = false;
+      codeInput.placeholder = "粘贴从 Fluent 复制的连接口令或配对码";
+      const codeLabel = el("label", "bcm-pairing-field");
+      codeLabel.append(el("span", "", "配对口令"), codeInput);
+      const baseInput = el("input");
+      baseInput.type = "text";
+      baseInput.autocomplete = "off";
+      baseInput.spellcheck = false;
+      baseInput.placeholder = DEFAULT_SYNC_BASE;
+      const baseLabel = el("label", "bcm-pairing-field");
+      baseLabel.append(el("span", "", "本机地址"), baseInput);
+      const autoInput = el("input");
+      autoInput.type = "checkbox";
+      const autoLabel = el("label", "bcm-checkbox-row");
+      autoLabel.append(el("span", "", "记录后自动发送"), autoInput);
+      const status = el("p", "bcm-pairing-status");
+      status.setAttribute("role", "status");
+      let busy = false;
+      function setStatus(message, state = "") {
+        status.textContent = message;
+        status.dataset.state = state;
+      }
+      function run(event, action) {
+        if (!event.isTrusted || busy) return;
+        busy = true;
+        updateControls();
+        Promise.resolve().then(action).catch((error) => setStatus(error.message, "error")).finally(() => {
+          busy = false;
+          if (section.isConnected) updateControls();
+        });
+      }
+      function updateControls() {
+        const paired = Boolean(settings.getSync().token);
+        connect.disabled = codeInput.disabled = busy || missingGrants.length > 0;
+        test.hidden = clear.hidden = !paired;
+        test.disabled = busy || !paired || !request;
+        clear.disabled = busy || !paired || missingStorage.length > 0;
+        baseInput.disabled = autoInput.disabled = busy || missingStorage.length > 0;
+      }
+      function applySaved(pairing) {
+        baseInput.value = pairing.base;
+        autoInput.checked = pairing.auto;
+        setStatus(pairing.token ? "已保存配对口令。" : "");
+        updateControls();
+      }
+      async function connectFluent() {
+        const draft = parseSyncCode(codeInput.value, baseInput.value);
+        codeInput.value = "";
+        setStatus("正在保存配对口令…");
+        const pairing = await settings.setSync({ ...draft, auto: true });
+        applySaved(pairing);
+        void refreshSyncStatus();
+        setStatus("已保存，正在测试连接…");
+        try {
+          await sync.ping(pairing);
+          setStatus("已连接本机 Fluent，看剧按 C 将自动同步。", "success");
+          void catchUp();
+        } catch (error) {
+          setStatus(`配对已保存。${error.message}。`, "error");
+        }
+      }
+      const connect = button2("一键连接并开启自动同步", (event) => run(event, connectFluent), "bcm-primary");
+      const test = button2("测试连接", (event) => run(event, async () => {
+        setStatus("正在测试连接…");
+        await sync.ping();
+        setStatus(settings.getSync().auto ? "已连接本机 Fluent，看剧按 C 将自动同步。" : "已连接本机 Fluent。", "success");
+        void catchUp();
+      }));
+      const clear = button2("清除配对", (event) => run(event, async () => {
+        const pairing = await settings.setSync({ base: settings.getSync().base, token: "", auto: false });
+        codeInput.value = "";
+        applySaved(pairing);
+        setStatus("已清除配对。场景仍可通过 JSON 导出。");
+        void refreshSyncStatus();
+      }));
+      codeInput.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" || event.isComposing) return;
+        event.preventDefault();
+        if (!connect.disabled) run(event, connectFluent);
+      });
+      const actions = el("div", "bcm-panel-actions");
+      actions.append(connect, test, clear);
+      section.append(intro, codeLabel, actions, status, baseLabel, autoLabel);
+      const initial = settings.getSync();
+      applySaved(initial);
+      Promise.resolve(settings.readySync()).then(() => {
+        if (!busy && baseInput.value === initial.base && autoInput.checked === initial.auto) applySaved(settings.getSync());
+      }).catch(fail2);
+      async function savePreferences() {
+        await settings.readySync();
+        if (busy) throw new Error("请等当前配对操作完成");
+        const saved = settings.getSync();
+        if (baseInput.value.trim() === saved.base && autoInput.checked === saved.auto) return saved;
+        const base = normalizeSyncBase(baseInput.value);
+        if (saved.token && base !== saved.base) {
+          throw new Error("更换本机地址时，请粘贴对应的配对口令并连接。");
+        }
+        const pairing = await settings.setSync({ base, token: saved.token, auto: autoInput.checked });
+        void catchUp();
+        return pairing;
+      }
+      return { section, focus: () => (codeInput.disabled ? diagnostic : codeInput).focus(), savePreferences, setStatus };
+    }
+    function showSettings({ focusPairing = false } = {}) {
       if (!snapshot) return;
       config = settings.get(snapshot.identity.seriesId);
       showPanel("设置");
       panel.append(el("p", "", "遮罩位置按剧集保存，其他设置全局生效。"));
       const form = el("form");
       const inputs = /* @__PURE__ */ new Map();
+      const pairing = pairingSettings();
+      form.append(pairing.section);
       const add = (key, label, type, min, max, step) => {
         const row = el("label");
         row.append(el("span", "", label));
@@ -3187,65 +3412,26 @@
         shortcutInputs.set(action.id, input);
       }
       form.append(shortcutSection);
-      const desktopSection = el("fieldset", "bcm-shortcut-section");
-      desktopSection.append(el("legend", "", "同步到本机 Fluent"));
-      const baseLabel = el("label");
-      baseLabel.append(el("span", "", "本机地址"));
-      const baseInput = el("input");
-      baseInput.type = "text";
-      baseInput.autocomplete = "off";
-      baseInput.placeholder = DEFAULT_SYNC_BASE;
-      const savedSync = settings.getSync();
-      baseInput.value = savedSync.base;
-      baseLabel.append(baseInput);
-      const autoLabel = el("label");
-      const autoInput = el("input");
-      autoInput.type = "checkbox";
-      autoInput.checked = savedSync.auto;
-      autoLabel.append(el("span", "", "记录后自动发送"), autoInput);
-      const syncStatus = el("p", "bcm-shortcut-hint", savedSync.token ? "已保存配对码。" : "在 Fluent 的「B 站看剧」配对设置中生成配对码。");
-      const autoHint = el("p", "bcm-shortcut-hint", "自动发送开启后，离线记录会在打开页面、切回此页或打开记录库时尝试补传。");
-      syncStatus.setAttribute("role", "status");
-      const pairActions = el("div", "bcm-panel-actions");
-      const trusted = (event, action) => {
-        if (event.isTrusted) Promise.resolve().then(action).catch((error) => {
-          syncStatus.textContent = error.message;
-        });
-      };
-      pairActions.append(button2("输入配对码", (event) => trusted(event, () => {
-        const base = normalizeSyncBase(baseInput.value);
-        const token = window.prompt("粘贴桌面英语学习器显示的配对码", "")?.trim();
-        if (!token) return;
-        if (!/^[\w-]{1,128}$/.test(token)) throw new Error("配对码格式无效");
-        settings.setSync({ base, token, auto: autoInput.checked });
-        syncStatus.textContent = "配对码已保存，可以测试连接。";
-        catchUp();
-      })), button2("测试连接", (event) => trusted(event, async () => {
-        await sync.ping({ base: baseInput.value, token: settings.getSync().token });
-        syncStatus.textContent = "桌面学习器连接正常。";
-      })), button2("清除配对", (event) => trusted(event, () => {
-        settings.setSync({ base: settings.getSync().base, token: "", auto: false });
-        autoInput.checked = false;
-        syncStatus.textContent = "已清除配对。场景仍可通过 JSON 导出。";
-        catchUp();
-      })));
-      desktopSection.append(baseLabel, autoLabel, autoHint, pairActions, syncStatus);
-      form.append(desktopSection);
       const actions = el("div", "bcm-panel-actions");
       const submit = el("button", "bcm-primary", "保存设置");
       submit.type = "submit";
-      actions.append(submit, button2("重置本剧位置", () => {
+      actions.append(submit, button2("重置本剧位置", async () => {
+        const seriesId = configSeries;
         try {
-          config = settings.reset(snapshot.identity.seriesId);
-          paint();
-          notify("本剧遮罩已恢复默认位置");
+          const saved = await settings.reset(seriesId);
+          if (seriesId === configSeries) {
+            config = saved;
+            paint();
+            notify("本剧遮罩已恢复默认位置");
+          }
         } catch (error) {
           fail2(error);
         }
       }), button2("关闭", closePanel));
       form.append(actions);
-      form.addEventListener("submit", (event) => {
+      form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (!event.isTrusted || submit.disabled) return;
         const patch = {};
         for (const [key, input] of inputs) patch[key] = input.tagName === "SELECT" ? input.value : Number(input.value);
         const conflict = findShortcutConflict(shortcutDrafts);
@@ -3254,32 +3440,33 @@
           return;
         }
         patch.shortcuts = { ...shortcutDrafts };
-        const pairing = settings.getSync();
-        if (event.isTrusted && (baseInput.value.trim() !== pairing.base || autoInput.checked !== pairing.auto)) {
+        const seriesId = configSeries;
+        submit.disabled = true;
+        try {
+          let savedPairing;
           try {
-            settings.setSync({
-              base: normalizeSyncBase(baseInput.value),
-              token: pairing.token,
-              auto: autoInput.checked
-            });
-            catchUp();
+            savedPairing = await pairing.savePreferences();
           } catch (error) {
-            syncStatus.textContent = error.message;
+            pairing.setStatus(error.message, "error");
             return;
           }
-        }
-        try {
-          config = settings.patch(snapshot.identity.seriesId, patch);
-          peek = false;
-          paint();
-          closePanel();
-          notify(autoInput.checked && !pairing.token ? "设置已保存，配对后才会自动发送。" : "设置已保存");
+          const saved = await settings.patch(seriesId, patch);
+          if (seriesId === configSeries) {
+            config = saved;
+            peek = false;
+            paint();
+          }
+          if (form.isConnected) closePanel();
+          notify(savedPairing.auto && !savedPairing.token ? "设置已保存，配对后才会自动发送。" : "设置已保存");
         } catch (error) {
           fail2(error);
+        } finally {
+          submit.disabled = false;
         }
       });
       panel.append(form);
-      inputs.get("mode").focus();
+      if (focusPairing) pairing.focus();
+      else inputs.get("mode").focus();
     }
     const notebook = createNotebook({
       repo,
@@ -3304,14 +3491,17 @@
       } catch {
       }
     }
-    function saveGeometry() {
+    async function saveGeometry() {
       clearTimeout(saveTimer);
       saveTimer = null;
       if (!geometryDirty || !config || !configSeries) return;
+      const seriesId = configSeries;
+      const { left, top, width, height } = config;
+      geometryDirty = false;
       try {
-        config = settings.patch(configSeries, { left: config.left, top: config.top, width: config.width, height: config.height });
-        geometryDirty = false;
+        await settings.patch(seriesId, { left, top, width, height });
       } catch (error) {
+        if (seriesId === configSeries) geometryDirty = true;
         fail2(error);
       }
     }
@@ -3351,17 +3541,33 @@
     function toggleEdit() {
       if (!snapshot) return;
       edit = !edit;
-      if (edit && !config.enabled) config = settings.patch(configSeries, { enabled: true });
+      if (edit && !config.enabled) void setMaskEnabled(true);
       paint();
       wakeDock();
       notify(edit ? "拖动遮罩或边缘手柄调整，完成后点击「完成调节」" : "遮罩已锁定");
     }
-    function toggleMask() {
-      if (snapshot) {
-        config = settings.patch(configSeries, { enabled: !config.enabled });
-        paint();
-        wakeDock();
+    async function setMaskEnabled(enabled) {
+      const seriesId = configSeries;
+      const revision = ++enabledRevision;
+      config.enabled = enabled;
+      paint();
+      wakeDock();
+      try {
+        const saved = await settings.patch(seriesId, { enabled });
+        if (seriesId === configSeries && enabledRevision === revision && config.enabled !== saved.enabled) {
+          config.enabled = saved.enabled;
+          paint();
+        }
+      } catch (error) {
+        if (seriesId === configSeries && enabledRevision === revision) {
+          config.enabled = settings.get(seriesId).enabled;
+          paint();
+        }
+        fail2(error);
       }
+    }
+    function toggleMask() {
+      if (snapshot) void setMaskEnabled(!config.enabled);
     }
     async function capture(event) {
       if (captureBusy || !snapshot) return;
@@ -3412,7 +3618,7 @@
       clearTimeout(hideTimer);
       mask?.remove();
       dock?.remove();
-      mask = dock = dockSync = null;
+      mask = dock = dockSync = dockConnect = null;
       if (container?.dataset.bcmPositionOwner === VERSION) {
         container.style.position = container.dataset.bcmPreviousPosition || "";
         delete container.dataset.bcmPositionOwner;
@@ -3506,8 +3712,11 @@
         dock.append(b);
       }
       dockSync = syncControls();
+      dockConnect = button2("连接 Fluent", () => showSettings({ focusPairing: true }), "bcm-connect-button");
+      dockConnect.dataset.action = "connect";
+      dockConnect.hidden = Boolean(syncView);
       renderSyncStatus(dockSync);
-      dock.append(dockSync);
+      dock.append(dockConnect, dockSync);
       container.append(mask, dock);
       container.addEventListener("pointermove", wakeDock, { signal, passive: true });
       container.addEventListener("pointerenter", wakeDock, { signal, passive: true });
@@ -3535,7 +3744,16 @@
           saveGeometry();
         }
         configSeries = current?.identity.seriesId;
-        if (configSeries) config = settings.get(configSeries);
+        if (configSeries) {
+          const seriesId = configSeries;
+          config = settings.get(seriesId);
+          if (!gmGet && gmGetAsync) void settings.ready(seriesId).then(() => {
+            if (seriesId === configSeries && !geometryDirty) {
+              config = settings.get(seriesId);
+              paint();
+            }
+          }).catch(fail2);
+        }
         edit = peek = wheeling = false;
       }
       snapshot = current;
@@ -3669,7 +3887,7 @@
       for (const timer of [hideTimer, wheelTimer, saveTimer, toastTimer]) clearTimeout(timer);
       if (frame != null) cancelAnimationFrame(frame);
     }, { once: true });
-    catchUp();
+    void catchUp();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

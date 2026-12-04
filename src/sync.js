@@ -10,15 +10,30 @@ export function normalizeSyncBase(raw) {
     catch { throw new Error('本机端口无效'); }
 }
 
+function normalizePairToken(value) {
+    const token = String(value ?? '').trim();
+    if (!token) throw new Error('请粘贴 Fluent 的连接口令或配对码');
+    if (!/^[\w-]{1,128}$/.test(token)) throw new Error('配对码格式无效，请从 Fluent 重新复制');
+    return token;
+}
+
+export function parseSyncCode(raw, base = DEFAULT_SYNC_BASE) {
+    const value = String(raw).trim();
+    const separator = value.indexOf('#');
+    if (separator === -1) return { base: normalizeSyncBase(base), token: normalizePairToken(value) };
+    return {
+        base: normalizeSyncBase(value.slice(0, separator)),
+        token: normalizePairToken(value.slice(separator + 1)),
+    };
+}
+
 export function createSync({ repo, read, request }) {
     let pending = Promise.resolve();
     let catchingUp = null;
     let catchUpRequested = false;
 
     function pairing(draft = read()) {
-        const token = draft?.token?.trim();
-        if (!token) throw new Error('请在设置中填写配对码，或使用 JSON 备份');
-        if (!/^[\w-]{1,128}$/.test(token)) throw new Error('配对码格式无效');
+        const token = normalizePairToken(draft?.token);
         return { base: normalizeSyncBase(draft.base), token, auto: draft.auto === true };
     }
 
@@ -28,34 +43,50 @@ export function createSync({ repo, read, request }) {
     }
 
     function send({ base, token }, endpoint, notes) {
-        if (typeof request !== 'function') throw new Error('脚本管理器未提供本机连接接口');
+        if (typeof request !== 'function') throw new Error('缺少 GM_xmlhttpRequest / GM.xmlHttpRequest 权限');
         const url = base + '/api/captures/scenes/' + endpoint;
         const headers = { 'X-Scene-Sync-Token': token };
         if (notes) headers['Content-Type'] = 'application/json';
         return new Promise((resolve, reject) => {
-            const failed = () => reject(new Error('无法连接桌面端，请确认服务已启动后重试'));
-            request({
-                method: notes ? 'POST' : 'GET', url, headers, timeout: endpoint === 'ping' ? 2000 : 8000,
-                redirect: 'error', anonymous: true,
-                data: notes ? JSON.stringify({ notes }) : undefined,
-                onerror: failed, ontimeout: failed, onabort: failed,
-                onload(response) {
-                    if (response.finalUrl && response.finalUrl !== url) {
-                        reject(new Error('本机连接返回了意外响应'));
-                        return;
-                    }
-                    if (response.status === 403) { reject(new Error('配对码无效，请重新配对')); return; }
-                    if (response.status !== 200) {
-                        const error = new Error('桌面端拒绝了此请求');
-                        error.status = response.status;
-                        reject(error);
-                        return;
-                    }
-                    try {
-                        resolve(JSON.parse(response.responseText));
-                    } catch (error) { reject(new Error('本机连接返回了意外响应', { cause: error })); }
-                },
-            });
+            let handle;
+            const timeout = endpoint === 'ping' ? 2000 : 8000;
+            const timer = setTimeout(() => {
+                failed();
+                try { handle?.abort?.(); } catch { /* The timeout has already settled the request. */ }
+            }, timeout);
+            function failed() {
+                clearTimeout(timer);
+                reject(new Error('无法连接本机 Fluent，请先启动 Fluent，再测试连接'));
+            }
+            function loaded(response) {
+                clearTimeout(timer);
+                if (!response) { failed(); return; }
+                if (response.finalUrl && response.finalUrl !== url) {
+                    reject(new Error('本机连接返回了意外响应'));
+                    return;
+                }
+                if (response.status === 403) { reject(new Error('Fluent 拒绝配对，请确认配对码和服务版本')); return; }
+                if (response.status !== 200) {
+                    const error = new Error('桌面端拒绝了此请求');
+                    error.status = response.status;
+                    reject(error);
+                    return;
+                }
+                try {
+                    resolve(JSON.parse(response.responseText));
+                } catch (error) { reject(new Error('本机连接返回了意外响应', { cause: error })); }
+            }
+            try {
+                handle = request({
+                    method: notes ? 'POST' : 'GET', url, headers, timeout,
+                    redirect: 'error', anonymous: true,
+                    data: notes ? JSON.stringify({ notes }) : undefined,
+                    onerror: failed, ontimeout: failed, onabort: failed, onload: loaded,
+                });
+                if (handle?.then) Promise.resolve(handle).then(response => {
+                    if (response?.status !== undefined) loaded(response);
+                }, failed);
+            } catch { failed(); }
         });
     }
 

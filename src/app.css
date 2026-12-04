@@ -149,6 +149,8 @@
 }
 .bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }
 .bcm-dock .bcm-version-button { color: var(--bcm-muted); }
+.bcm-dock .bcm-connect-button { background: var(--bcm-subtle); }
+.bcm-dock .bcm-connect-button:hover { background: var(--bcm-hover); }
 .bcm-sync-controls {
   display: inline-flex;
   align-items: center;
@@ -210,7 +212,7 @@
   gap: 8px;
   margin: 10px 0;
 }
-.bcm-panel input, .bcm-panel select {
+.bcm-panel input:not([type="checkbox"]), .bcm-panel select {
   width: 100%;
   min-width: 0;
   min-height: 36px;
@@ -250,6 +252,31 @@
 .bcm-shortcut-section legend { padding: 0 8px 0 0; font-size: 15px; font-weight: 650; }
 .bcm-shortcut-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .bcm-panel .bcm-shortcut-hint { margin: 0; font-size: 12px; }
+.bcm-pairing { margin-top: 12px; }
+.bcm-pairing > * + * { margin-top: 8px; }
+.bcm-pairing-field { display: grid; gap: 4px; }
+.bcm-pairing .bcm-panel-actions { margin-top: 8px; }
+.bcm-panel .bcm-pairing-diagnostic,
+.bcm-panel .bcm-pairing-status { margin: 6px 0; font-size: 12px; overflow-wrap: anywhere; }
+.bcm-panel .bcm-pairing-status:empty { margin: 0; }
+.bcm-panel .bcm-pairing-diagnostic,
+.bcm-panel .bcm-pairing-status[data-state="error"] { color: var(--bcm-danger); }
+.bcm-panel .bcm-pairing-status[data-state="success"] { color: #166534; }
+.bcm-checkbox-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+}
+.bcm-panel .bcm-checkbox-row input {
+  appearance: auto;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--bcm-focus);
+}
 .bcm-panel .bcm-shortcut-reset, .bcm-panel .bcm-shortcut-clear { padding-inline: 8px; font-size: 12px; }
 .bcm-shortcut-row {
   display: grid;
@@ -286,5 +313,6 @@
 @media (max-width: 440px) {
   .bcm-panel { padding: 16px; }
   .bcm-shortcut-row { grid-template-columns: minmax(0, 1fr) minmax(0, 55%); }
+  .bcm-pairing .bcm-panel-actions .bcm-primary { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { .bcm-dock { transition: none; } }

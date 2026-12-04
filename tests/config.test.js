@@ -6,6 +6,7 @@ import { DEFAULT_SHORTCUTS } from '../src/shortcuts.js';
 const LEGACY_KEY = 'bili_caption_mask_v200_cfg';
 const GLOBAL_KEY = 'bili_caption_mask_v240_global';
 const SERIES_PREFIX = 'bili_caption_mask_v240_series:';
+const SYNC_KEY = 'bili_caption_study_scene_sync';
 const V250_KEYS = {
     capture: 'Alt+S', notebook: 'Alt+B', toggleMask: 'Alt+C', editMask: 'Alt+Z', peek: 'Alt',
     reveal: 'Space', rateAgain: '1', rateHard: '2', rateGood: '3'
@@ -20,6 +21,60 @@ function memoryStorage(initial = {}) {
         removeItem(key) { data.delete(key); }
     };
 }
+
+test('GM4 loads secure pairing and updates synchronously readable settings only after writes finish', async () => {
+    const localStorage = memoryStorage({ [SYNC_KEY]: '{"base":"http://localhost:8111","token":"from-page"}' });
+    const gm = memoryStorage({ [SYNC_KEY]: '{"base":"http://localhost:8765","token":"original"}',
+        [`${SERIES_PREFIX}one`]: '{"left":8}' });
+    const pending = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    let delay = true;
+    const options = {
+        localStorage,
+        gmGetAsync: async (key, fallback) => gm.getItem(key) ?? fallback,
+        gmSetAsync: async (key, value) => {
+            if (delay && key === SYNC_KEY) {
+                entered.resolve();
+                await pending.promise;
+            }
+            gm.setItem(key, value);
+        },
+    };
+    const store = createConfigStore(options);
+    assert.equal(store.getSync().token, '');
+    await Promise.all([store.ready('one'), store.readySync()]);
+    assert.equal(store.get('one').left, 8);
+    assert.equal(store.getSync().token, 'original');
+    const pairing = { base: 'http://localhost:8082', token: 'replacement', auto: true };
+    const saving = store.setSync(pairing);
+    await entered.promise;
+    assert.equal(store.getSync().token, 'original');
+    pending.resolve();
+    assert.deepEqual(await saving, pairing);
+    assert.deepEqual(store.getSync(), pairing);
+    delay = false;
+    await Promise.all([store.patch('one', { top: 71 }), store.patch('one', { width: 60 })]);
+    const reloaded = createConfigStore(options);
+    await Promise.all([reloaded.ready('one'), reloaded.readySync()]);
+    assert.deepEqual(reloaded.getSync(), pairing);
+    assert.equal(reloaded.get('one').top, 71);
+    assert.equal(reloaded.get('one').width, 60);
+    assert.deepEqual(localStorage.writes, []);
+});
+
+test('a rejected GM4 write keeps the previous pairing and does not expose the code in the error', async () => {
+    const localStorage = memoryStorage();
+    const store = createConfigStore({
+        localStorage,
+        gmGetAsync: async () => '{"base":"http://localhost:8082","token":"original"}',
+        gmSetAsync: async (_, value) => { throw new Error(value); },
+    });
+    await store.readySync();
+    await assert.rejects(store.setSync({ base: 'http://localhost:8082', token: 'secret-replacement', auto: true }),
+        { message: '配对无法保存，请在脚本管理器中检查存储权限。' });
+    assert.equal(store.getSync().token, 'original');
+    assert.deepEqual(localStorage.writes, []);
+});
 
 test('config defaults are independent snapshots and geometry remains inside the player', () => {
     const localStorage = memoryStorage();

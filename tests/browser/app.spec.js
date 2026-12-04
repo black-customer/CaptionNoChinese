@@ -11,7 +11,7 @@ async function boot(page) {
     body: route.request().url().includes('/__bcm__/bundle.js') ? script : fixture,
   }));
   await page.goto(url);
-  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.2.0');
+  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.2.1');
   await expect(page.locator('.bcm-dock')).toBeVisible();
   await page.waitForFunction(() => document.querySelector('video').readyState >= 2);
 }
@@ -277,23 +277,23 @@ test('desktop and narrow layouts keep controls inside the viewport',async({page}
   await page.keyboard.press('Escape');
   await dockClick(page, 'capture');
   await expect(page.locator('.bcm-notification')).toHaveText('已记录 00:42');
-  await page.screenshot({path:'artifacts/v3.2.0-desktop-player.png'});
+  await page.screenshot({path:'artifacts/v3.2.1-desktop-player.png'});
   await dockClick(page, 'notebook');
   await expect(page.locator('.bcm-note-image')).toBeVisible();
   await expect(page.locator('.bcm-notification')).toBeHidden();
-  await page.screenshot({path:'artifacts/v3.2.0-desktop.png'});
+  await page.screenshot({path:'artifacts/v3.2.1-desktop.png'});
   await page.setViewportSize({width:390,height:780});
   const notebook = page.locator('.bcm-notebook');
   await expect(notebook).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await expect(dock).toHaveCSS('top', '48px');
   expect(await notebook.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
   expect(await notebook.locator('.bcm-notebook-scroll').evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.2.0-narrow.png'});
+  await page.screenshot({path:'artifacts/v3.2.1-narrow.png'});
   await notebook.getByRole('button', { name: '设置' }).click();
   const panel = page.locator('.bcm-panel');
   await expect(panel).toHaveCSS('color-scheme', 'light');
   expect(await panel.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.2.0-narrow-settings.png'});
+  await page.screenshot({path:'artifacts/v3.2.1-narrow-settings.png'});
   expect(errors).toEqual([]);
 });
 
@@ -431,6 +431,11 @@ test('pairs locally, retries an offline send and skips acknowledged notes after 
     const values = new Map();
     window.GM_getValue = (key, fallback) => values.get(key) ?? fallback;
     window.GM_setValue = (key, value) => values.set(key, value);
+    window.GM = {
+      getValue() { throw new Error('legacy getter must take precedence'); },
+      setValue() { throw new Error('legacy setter must take precedence'); },
+      xmlHttpRequest() { throw new Error('legacy request must take precedence'); }
+    };
     window.GM_xmlhttpRequest = options => {
       const url = new URL(options.url);
       if (url.origin !== 'http://localhost:8082' || options.redirect !== 'error' ||
@@ -455,13 +460,19 @@ test('pairs locally, retries an offline send and skips acknowledged notes after 
           : '{"imported":1,"duplicates":0}' });
     };
   });
+  async function pairForManualSend() {
+    await dockClick(page, 'connect');
+    const code = page.getByLabel('配对口令');
+    await expect(code).toBeFocused();
+    await code.fill('synthetic-pair-code');
+    await page.getByRole('button', { name: '一键连接并开启自动同步' }).click();
+    await expect(page.getByText('已连接本机 Fluent，看剧按 C 将自动同步。')).toBeVisible();
+    await page.getByLabel('记录后自动发送').uncheck();
+    await page.getByRole('button', { name: '保存设置' }).click();
+    await expect(page.locator('.bcm-panel')).toBeHidden();
+  }
   await boot(page);
-  await dockClick(page, 'version');
-  page.once('dialog', dialog => dialog.accept('synthetic-pair-code'));
-  await page.getByRole('button', { name: '输入配对码' }).click();
-  await page.getByRole('button', { name: '测试连接' }).click();
-  await expect(page.getByText('桌面学习器连接正常。')).toBeVisible();
-  await page.locator('.bcm-panel').getByRole('button', { name: '关闭', exact: true }).click();
+  await pairForManualSend();
   await captureAndOpen(page);
   const send = page.getByRole('button', { name: '发送到本机学习器' });
   await send.click();
@@ -469,11 +480,7 @@ test('pairs locally, retries an offline send and skips acknowledged notes after 
   await send.click();
   await expect(page.getByText('已发送 1 条，跳过 0 条已发送记录。')).toBeVisible();
   await page.reload();
-  await dockClick(page, 'version');
-  page.once('dialog', dialog => dialog.accept('synthetic-pair-code'));
-  await page.getByRole('button', { name: '输入配对码' }).click();
-  await expect(page.getByText('配对码已保存，可以测试连接。')).toBeVisible();
-  await page.locator('.bcm-panel').getByRole('button', { name: '关闭', exact: true }).click();
+  await pairForManualSend();
   await dockClick(page, 'notebook');
   await send.click();
   await expect(page.getByText('已发送 0 条，跳过 1 条已发送记录。')).toBeVisible();
@@ -500,6 +507,101 @@ test('saves the loopback address and auto-send preference before pairing', async
   await dockClick(page, 'version');
   await expect(page.getByLabel('本机地址')).toHaveValue('http://localhost:8768');
   await expect(page.getByLabel('记录后自动发送')).toBeChecked();
+});
+
+test('GM4 pairs from one pasted code after saving and keeps compact controls on desktop and narrow screens', async ({ page }) => {
+  const values = new Map();
+  const writeStarted = Promise.withResolvers();
+  const allowWrite = Promise.withResolvers();
+  await page.exposeBinding('managerRead', (_, key, fallback) => values.get(key) ?? fallback);
+  await page.exposeBinding('managerWrite', async (_, key, value) => {
+    if (!values.has(key)) {
+      writeStarted.resolve();
+      await allowWrite.promise;
+    }
+    values.set(key, value);
+  });
+  await page.addInitScript(() => {
+    window.pairingPings = [];
+    window.fluentReachable = true;
+    window.GM = {
+      getValue: (key, fallback) => window.managerRead(key, fallback),
+      setValue: (key, value) => window.managerWrite(key, value),
+      async xmlHttpRequest(options) {
+        if (this !== window.GM) throw new Error('GM receiver was lost');
+        window.pairingPings.push({ url: options.url, token: options.headers['X-Scene-Sync-Token'] });
+        if (!window.fluentReachable) throw new Error('offline');
+        return { status: 200, finalUrl: options.url, responseText: '{"ok":true,"protocol":2}' };
+      }
+    };
+  });
+  await boot(page);
+  await dockClick(page, 'connect');
+  const panel = page.locator('.bcm-panel');
+  const code = page.getByLabel('配对口令');
+  const base = page.getByLabel('本机地址');
+  const auto = page.getByLabel('记录后自动发送');
+  await expect(code).toBeFocused();
+  await expect(base).toHaveValue('http://localhost:8082');
+  await expect(auto).not.toBeChecked();
+  await mkdir('artifacts', { recursive: true });
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    const { width: checkboxWidth, height: checkboxHeight } = await auto.boundingBox();
+    expect(checkboxWidth).toBe(18);
+    expect(checkboxHeight).toBe(18);
+    expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await panel.screenshot({ path: `artifacts/v3.2.1-pairing-${width}.png` });
+  }
+  await base.fill('http://localhost:8777');
+  await code.fill('http://localhost:8082#gm4-pair-code');
+  await page.getByRole('button', { name: '一键连接并开启自动同步' }).click();
+  try {
+    await writeStarted.promise;
+    await expect(page.getByText('正在保存配对口令…')).toBeVisible();
+    expect(await page.evaluate(() => window.pairingPings)).toEqual([]);
+  } finally { allowWrite.resolve(); }
+  await expect(page.getByText('已连接本机 Fluent，看剧按 C 将自动同步。')).toBeVisible();
+  await expect(auto).toBeChecked();
+  await expect(base).toHaveValue('http://localhost:8082');
+  await expect(code).toHaveValue('');
+  expect(await page.evaluate(() => window.pairingPings)).toEqual([
+    { url: 'http://localhost:8082/api/captures/scenes/ping', token: 'gm4-pair-code' }
+  ]);
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('gm4-pair-code');
+  const dock = page.locator('.bcm-dock');
+  await expect(dock.getByRole('button', { name: '连接 Fluent', exact: true })).toBeHidden();
+  await expect(dock.getByRole('link', { name: '打开 Fluent ↗' })).toHaveAttribute('href', 'http://localhost:8082/bridge?tab=scenes');
+  await page.reload();
+  await dockClick(page, 'version');
+  await expect(auto).toBeChecked();
+  await expect(code).toHaveValue('');
+  await page.getByRole('button', { name: '清除配对' }).click();
+  await expect(auto).not.toBeChecked();
+  await expect(dock.getByRole('button', { name: '连接 Fluent', exact: true })).toBeVisible();
+
+  await page.evaluate(() => { window.fluentReachable = false; });
+  await code.fill('http://127.0.0.1:8768#replacement-code');
+  await code.press('Enter');
+  await expect(page.getByText(/配对已保存.*请先启动 Fluent/)).toBeVisible();
+  await expect(base).toHaveValue('http://127.0.0.1:8768');
+  await expect(auto).toBeChecked();
+  await page.evaluate(() => { window.fluentReachable = true; });
+  await page.getByRole('button', { name: '测试连接', exact: true }).click();
+  await expect(page.getByText('已连接本机 Fluent，看剧按 C 将自动同步。')).toBeVisible();
+});
+
+test('identifies missing GM permissions before attempting to pair', async ({ page }) => {
+  await page.addInitScript(() => { window.GM_getValue = (_, fallback) => fallback; });
+  await boot(page);
+  await dockClick(page, 'connect');
+  const diagnostic = page.locator('.bcm-pairing-diagnostic');
+  await expect(diagnostic).toContainText('GM_setValue / GM.setValue');
+  await expect(diagnostic).toContainText('GM_xmlhttpRequest / GM.xmlHttpRequest');
+  await expect(diagnostic).not.toContainText('GM_getValue');
+  await expect(diagnostic).toContainText('Tampermonkey 或 ScriptCat 安装完整 .user.js');
+  await expect(diagnostic).toBeFocused();
+  await expect(page.getByRole('button', { name: '一键连接并开启自动同步' })).toBeDisabled();
 });
 
 test('captures context while playing, queues offline and silently catches up through Fluent v2', async ({ page }) => {
@@ -555,7 +657,7 @@ test('captures context while playing, queues offline and silently catches up thr
   const notebook = page.locator('.bcm-notebook');
   await expect(notebook.locator('.bcm-sync-badge')).toHaveText('待同步 1');
   for (const area of [dock, notebook]) {
-    await expect(area.getByRole('link', { name: '打开 Fluent 开练 ↗' })).toHaveAttribute('href', 'http://localhost:8082/bridge?tab=scenes');
+    await expect(area.getByRole('link', { name: '打开 Fluent ↗' })).toHaveAttribute('href', 'http://localhost:8082/bridge?tab=scenes');
     expect(await area.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   }
   await expect.poll(() => page.evaluate(() => pingTimeouts.length)).toBe(2);
@@ -577,7 +679,7 @@ test('captures context while playing, queues offline and silently catches up thr
   });
   await page.reload();
   await dockClick(page, 'notebook');
-  await expect(notebook.getByRole('link', { name: '打开 Fluent 开练 ↗' })).toBeVisible();
+  await expect(notebook.getByRole('link', { name: '打开 Fluent ↗' })).toBeVisible();
   await expect(notebook.locator('.bcm-sync-badge')).toBeHidden();
   expect(await page.evaluate(() => receivedNotes)).toEqual([]);
   expect(errors).toEqual([]);

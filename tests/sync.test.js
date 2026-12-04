@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { IDBFactory } from 'fake-indexeddb';
-import { createSync, normalizeSyncBase } from '../src/sync.js';
+import { createSync, normalizeSyncBase, parseSyncCode } from '../src/sync.js';
 import { createRepository } from '../src/storage.js';
 
 test('only the two explicit HTTP loopback hosts are accepted', () => {
@@ -9,6 +9,34 @@ test('only the two explicit HTTP loopback hosts are accepted', () => {
     for (const value of ['https://localhost:8765', 'http://127.1:8765', 'http://localhost.evil',
         'http://localhost:8765/path', 'http://localhost@evil', 'http://127.0.0.1:65536',
         'http://[::1]:8765']) assert.throws(() => normalizeSyncBase(value));
+});
+
+test('pairing codes accept a bare token or a loopback address and token only', () => {
+    assert.deepEqual(parseSyncCode(' HTTP://LOCALHOST:8082#pair_ABC-123 '),
+        { base: 'http://localhost:8082', token: 'pair_ABC-123' });
+    assert.deepEqual(parseSyncCode('pair_ABC-123', 'http://127.0.0.1:8768/'),
+        { base: 'http://127.0.0.1:8768', token: 'pair_ABC-123' });
+    for (const value of ['http://remote.example#secret', 'http://localhost@remote.example#secret',
+        'http://localhost:8082/path#secret', 'http://localhost:8082#', 'http://localhost:8082#two#tokens',
+        'http://localhost:8082#abc?xyz', '', 'a'.repeat(129)]) assert.throws(() => parseSyncCode(value));
+});
+
+test('GM4 promise responses and rejections settle privileged requests without callbacks', async () => {
+    const history = [];
+    let online = true;
+    const sync = createSync({
+        read: () => ({ base: 'http://localhost:8082', token: 'paired' }),
+        request: async options => {
+            history.push(options);
+            if (!online) throw new Error('extension request failed');
+            return { status: 200, finalUrl: options.url, responseText: '{"ok":true}' };
+        },
+    });
+    await sync.ping();
+    assert.equal(history[0].redirect, 'error');
+    assert.equal(history[0].anonymous, true);
+    online = false;
+    await assert.rejects(sync.ping(), /请先启动 Fluent/);
 });
 
 test('incremental delivery persists only acknowledged notes and blocks redirects', async () => {

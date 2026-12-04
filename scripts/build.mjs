@@ -19,6 +19,9 @@ const metadata = `// ==UserScript==
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_xmlhttpRequest
+// @grant        GM.setValue
+// @grant        GM.getValue
+// @grant        GM.xmlHttpRequest
 // @connect      127.0.0.1
 // @connect      localhost
 // @run-at       document-start
