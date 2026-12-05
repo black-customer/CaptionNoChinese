@@ -1,4 +1,4 @@
-import { DEFAULT_SHORTCUTS, SHORTCUT_ACTIONS, normalizeShortcut, normalizeShortcutsMap } from './shortcuts.js';
+import { DEFAULT_SHORTCUTS, SHORTCUT_ACTIONS, STUDY_SHORTCUT_IDS, normalizeShortcut, normalizeShortcutsMap } from './shortcuts.js';
 
 export const DEFAULT_SYNC_BASE = 'http://localhost:8082';
 const SYNC_KEY = 'bili_caption_study_scene_sync';
@@ -10,10 +10,12 @@ const V250_GLOBAL_SHORTCUTS = { capture: 'Alt+S', notebook: 'Alt+B', toggleMask:
 const V250_REVIEW_SHORTCUTS = { reveal: 'Space', rateAgain: '1', rateHard: '2', rateGood: '3' };
 const DEFAULTS = Object.freeze({
     enabled: true, left: 15, top: 84, width: 70, height: 7.2,
-    blur: 14, mode: 'blur',
+    blur: 14, mode: 'blur', studyTools: false, fluentSync: false,
     shortcuts: DEFAULT_SHORTCUTS
 });
 const GEOMETRY = new Set(['left', 'top', 'width', 'height']);
+const FEATURES = ['studyTools', 'fluentSync'];
+const SWITCHES = new Set(['enabled', ...FEATURES]);
 const LIMITS = {
     left: [0, 100], top: [0, 100], width: [5, 100], height: [2, 100],
     blur: [0, 40]
@@ -58,7 +60,7 @@ function normalize(input) {
         const value = input?.[key];
         if (key === 'shortcuts') {
             output.shortcuts = normalizeShortcutsMap(value);
-        } else if (key === 'enabled') {
+        } else if (SWITCHES.has(key)) {
             if (typeof value === 'boolean') output[key] = value;
         } else if (key === 'mode') {
             if (value === 'blur' || value === 'solid') output[key] = value;
@@ -67,6 +69,7 @@ function normalize(input) {
             output[key] = Math.max(min, Math.min(max, value));
         }
     }
+    if (output.fluentSync) output.studyTools = true;
     output.left = Math.min(output.left, 100 - output.width);
     output.top = Math.min(output.top, 100 - output.height);
     return output;
@@ -88,7 +91,7 @@ export function createConfigStore(options = {}) {
     const gmSet = options.gmSet ?? options.gmSetAsync;
     const asyncRead = !options.gmGet && typeof options.gmGetAsync === 'function';
     const asyncWrite = !options.gmSet && typeof options.gmSetAsync === 'function';
-    const useGM = typeof gmGet === 'function' || typeof gmSet === 'function';
+    const useGM = typeof gmGet === 'function' && typeof gmSet === 'function';
     const cache = new Map();
     const loading = new Map();
     let writes = Promise.resolve();
@@ -110,8 +113,7 @@ export function createConfigStore(options = {}) {
         try { return parse(local()?.getItem(key)); } catch { return null; }
     }
 
-    function read(key) {
-        if (!useGM) return localRead(key);
+    function readGM(key) {
         if (asyncRead) return cache.get(key) ?? null;
         try {
             if (typeof gmGet !== 'function') return null;
@@ -122,6 +124,10 @@ export function createConfigStore(options = {}) {
             }
             return parse(value);
         } catch { return null; }
+    }
+
+    function read(key) {
+        return useGM ? readGM(key) : (localRead(key) ?? readGM(key));
     }
 
     function load(key, refresh = false) {
@@ -143,8 +149,9 @@ export function createConfigStore(options = {}) {
         return result;
     }
 
-    function ready(seriesId) {
-        return Promise.all([load(LEGACY_KEY), load(GLOBAL_KEY), load(seriesKey(seriesId))]);
+    function ready(seriesId, { refresh = false } = {}) {
+        const loadSettings = () => Promise.all([load(LEGACY_KEY), load(GLOBAL_KEY, refresh), load(seriesKey(seriesId), refresh)]);
+        return refresh && asyncRead ? serialize(loadSettings) : loadSettings();
     }
 
     function readySync() {
@@ -165,11 +172,27 @@ export function createConfigStore(options = {}) {
         const legacySeries = isPlain(old.series) && Object.hasOwn(old.series, id) && isPlain(old.series[id]) ? old.series[id] : {};
         const storedGlobal = read(GLOBAL_KEY);
         const mergedGlobal = { ...legacyGlobal, ...storedGlobal };
+        for (const key of FEATURES) mergedGlobal[key] = storedGlobal?.[key];
         // Inspect the saved snapshot before legacy fallback fields can be merged into current data.
         if (usesV250ShortcutDefaults(storedGlobal)) mergedGlobal.shortcuts = DEFAULT_SHORTCUTS;
         const global = onlyGlobal(normalize(mergedGlobal));
         const geometry = onlyGeometry(normalize({ ...legacyGlobal, ...legacySeries, ...read(key) }));
         return { ...DEFAULTS, ...global, ...geometry };
+    }
+
+    function hasSavedFeature(key) {
+        checkOpen();
+        return FEATURES.includes(key) && typeof read(GLOBAL_KEY)?.[key] === 'boolean';
+    }
+
+    function hasCustomizedStudyShortcut() {
+        checkOpen();
+        const stored = read(GLOBAL_KEY);
+        if (usesV250ShortcutDefaults(stored)) return false;
+        return STUDY_SHORTCUT_IDS.some(id => {
+            const shortcut = normalizeShortcut(stored?.shortcuts?.[id]);
+            return Boolean(shortcut) && shortcut !== DEFAULT_SHORTCUTS[id];
+        });
     }
 
     function writeError(error) {
@@ -218,7 +241,7 @@ export function createConfigStore(options = {}) {
                     normalized[action] = canonical;
                 }
                 accepted.shortcuts = normalized;
-            } else if (key === 'enabled') {
+            } else if (SWITCHES.has(key)) {
                 if (typeof value !== 'boolean') throw new Error(`设置 ${key} 必须是开关值`);
                 accepted[key] = value;
             } else if (key === 'mode') {
@@ -229,6 +252,12 @@ export function createConfigStore(options = {}) {
             } else {
                 accepted[key] = value;
             }
+        }
+        if (accepted.studyTools === false) {
+            if (accepted.fluentSync === true) throw new Error('启用 Fluent 同步需要同时启用场景记录库');
+            accepted.fluentSync = false;
+        } else if (accepted.fluentSync === true) {
+            accepted.studyTools = true;
         }
         if (asyncRead || asyncWrite) {
             return serialize(async () => {
@@ -245,7 +274,14 @@ export function createConfigStore(options = {}) {
         if (accepted.shortcuts) merged.shortcuts = { ...current.shortcuts, ...accepted.shortcuts };
         const result = normalize(merged);
         const keys = Object.keys(accepted);
-        const saveGlobal = () => keys.some(key => !GEOMETRY.has(key)) ? write(GLOBAL_KEY, onlyGlobal(result)) : undefined;
+        const saveGlobal = () => {
+            if (!keys.some(key => !GEOMETRY.has(key))) return;
+            const global = onlyGlobal(result);
+            for (const key of FEATURES) {
+                if (!Object.hasOwn(accepted, key) && !hasSavedFeature(key)) delete global[key];
+            }
+            return write(GLOBAL_KEY, global);
+        };
         const geometryWrite = keys.some(key => GEOMETRY.has(key)) ? write(seriesKey(seriesId), onlyGeometry(result)) : undefined;
         const lastWrite = geometryWrite?.then ? geometryWrite.then(saveGlobal) : saveGlobal();
         return lastWrite?.then ? lastWrite.then(() => result) : result;
@@ -258,7 +294,7 @@ export function createConfigStore(options = {}) {
     function dispose() { disposed = true; }
     function getSync() {
         checkOpen();
-        const stored = useGM && read(SYNC_KEY);
+        const stored = readGM(SYNC_KEY);
         return { base: typeof stored?.base === 'string' && stored.base ? stored.base : DEFAULT_SYNC_BASE,
             token: typeof stored?.token === 'string' ? stored.token : '', auto: stored?.auto === true };
     }
@@ -276,5 +312,5 @@ export function createConfigStore(options = {}) {
         return asyncRead || asyncWrite ? serialize(save) : save();
     }
 
-    return { get, patch, reset, dispose, ready, readySync, getSync, setSync };
+    return { get, patch, reset, dispose, ready, readySync, getSync, setSync, hasSavedFeature, hasCustomizedStudyShortcut };
 }

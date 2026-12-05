@@ -213,6 +213,39 @@ test('pre-capture reuses a small canvas, keeps only recent frames and reads visi
     assert.deepEqual((await adapter.capture()).contextFrames.map(frame => frame.offsetSec), [-4]);
 });
 
+test('pre-capture is lazy, releases its canvas and discards callbacks from a disabled session', async t => {
+    const encodes = [];
+    const env = fixture({ toBlob: (callback, type, quality) => {
+        const complete = () => callback(new Blob(['frame'], { type }));
+        if (quality === 0.72) encodes.push(complete);
+        else complete();
+    } });
+    const adapter = createPlayerAdapter({ ...env, preCaptureEnabled: false });
+    t.after(() => adapter.dispose());
+    env.advance(3000);
+    assert.equal(env.canvases.length, 0);
+    assert.equal(env.timers.size, 0);
+
+    adapter.setPreCaptureEnabled(true);
+    env.advance(1500);
+    const [canvas] = env.canvases;
+    assert.equal(canvas.width, 640);
+    adapter.setPreCaptureEnabled(false);
+    assert.deepEqual([canvas.width, canvas.height, env.timers.size], [0, 0, 0]);
+    env.advance(3000);
+    assert.equal(encodes.length, 1);
+
+    adapter.setPreCaptureEnabled(true);
+    env.media.currentTime = 125;
+    env.advance(1500);
+    assert.equal(encodes.length, 2);
+    encodes.forEach(complete => complete());
+    env.media.currentTime = 127;
+    assert.deepEqual((await adapter.capture()).contextFrames.map(frame => frame.offsetSec), [-2]);
+    adapter.setPreCaptureEnabled(false);
+    assert.equal((await adapter.capture()).contextFrames, undefined);
+});
+
 test('pre-capture enforces the compressed byte limit and releases frames on pause, hide and source change', async t => {
     const env = fixture({ toBlob: (callback, type, quality) =>
         callback(new Blob([new Uint8Array(quality === 0.72 ? 80_000 : 1)], { type })) });

@@ -5,15 +5,49 @@ const origin = 'https://www.bilibili.com';
 const url = `${origin}/video/BV1xx411c7mD/`;
 const fixture = await readFile(new URL('../fixtures/player.html', import.meta.url), 'utf8');
 const script = await readFile(new URL('../../bilibili-caption-blur-mask.user.js', import.meta.url), 'utf8');
+const globalKey = 'bili_caption_mask_v240_global';
+const syncKey = 'bili_caption_study_scene_sync';
+const errorsByPage = new WeakMap();
+test.beforeEach(({ page }) => {
+  const errors = [];
+  errorsByPage.set(page, errors);
+  page.on('pageerror', error => errors.push(error.message));
+});
+test.afterEach(({ page }) => { expect(errorsByPage.get(page)).toEqual([]); });
+
 async function boot(page) {
   await page.route(`${origin}/**`, route => route.fulfill({
     status: 200, contentType: route.request().url().includes('/__bcm__/bundle.js') ? 'text/javascript' : 'text/html',
     body: route.request().url().includes('/__bcm__/bundle.js') ? script : fixture,
   }));
   await page.goto(url);
-  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.2.1');
+  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.3.0');
   await expect(page.locator('.bcm-dock')).toBeVisible();
   await page.waitForFunction(() => document.querySelector('video').readyState >= 2);
+}
+async function expandExtensions(page) {
+  const extensions = page.locator('.bcm-extensions');
+  if (!(await extensions.evaluate(element => element.open))) await extensions.locator('summary').click();
+}
+async function saveSettings(page) {
+  await page.getByRole('button', { name: '保存设置', exact: true }).click();
+  await expect(page.locator('.bcm-panel')).toBeHidden();
+}
+async function bootStudy(page) {
+  await boot(page);
+  await dockClick(page, 'version');
+  await expandExtensions(page);
+  await page.getByLabel('启用场景记录库').check();
+  await saveSettings(page);
+}
+async function showPairing(page) {
+  const connect = page.locator('.bcm-dock [data-action="connect"]');
+  if (await connect.isVisible()) await dockClick(page, 'connect');
+  else {
+    await dockClick(page, 'version');
+    await expandExtensions(page);
+    await page.getByLabel('启用本机 Fluent 同步').check();
+  }
 }
 async function dockClick(page, action) {
   await page.locator('.bpx-player-video-wrap').hover({ position: { x: 8, y: 8 } });
@@ -28,9 +62,212 @@ async function downloadFile(page, format) {
   return { path: await download.path(), filename: download.suggestedFilename() };
 }
 
+test('fresh installs leave capture keys, storage and playback alone and allow reusing a hidden binding', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.backgroundWork = { opens: 0, scheduledSamples: 0, samples: 0, keys: [] };
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (...args) => { if (args[0] === 'BiliCaptionStudyDB') backgroundWork.opens++; return open(...args); };
+    const schedule = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay === 1500) backgroundWork.scheduledSamples++;
+      return schedule(callback, delay, ...args);
+    };
+    const toBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+      if (quality === 0.72) backgroundWork.samples++;
+      return toBlob.call(this, callback, type, quality);
+    };
+    document.addEventListener('keydown', event => {
+      if (['KeyC', 'KeyB'].includes(event.code)) backgroundWork.keys.push([event.code, event.defaultPrevented]);
+    });
+    window.GM_getValue = (key, fallback) => fallback;
+  });
+  await boot(page);
+  const dock = page.getByRole('toolbar', { name: '中文字幕遮罩 v3.3.0' });
+  await expect(dock.getByRole('button')).toHaveText(['v3.3.0', '遮罩 开', '调节', '帮助']);
+  await page.locator('.bpx-player-video-wrap').focus();
+  await page.keyboard.press('c');
+  await page.keyboard.press('Alt+b');
+  expect(await page.evaluate(() => backgroundWork.keys)).toEqual([['KeyC', false], ['KeyB', false]]);
+  await expect(page.locator('.bcm-notification')).toBeHidden();
+  await expect(page.locator('.bcm-notebook')).toBeHidden();
+
+  const panel = page.locator('.bcm-panel');
+  await mkdir('artifacts', { recursive: true });
+  for (const [width, height] of [[1280, 850], [390, 780]]) {
+    await page.setViewportSize({ width, height });
+    await dockClick(page, 'help');
+    await expect(panel.locator('dt')).toHaveCount(4);
+    await expect(panel).not.toContainText(/Fluent|一键记录|开关记录库/);
+    expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await panel.screenshot({ path: `artifacts/v3.3.0-mask-help-${width}.png` });
+    await page.keyboard.press('Escape');
+    await dockClick(page, 'version');
+    await expect(panel.locator('details')).toHaveJSProperty('open', false);
+    await expect(panel.locator('[data-shortcut-action]:visible')).toHaveCount(3);
+    await expect(panel.locator('.bcm-pairing-body')).toBeHidden();
+    expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await panel.screenshot({ path: `artifacts/v3.3.0-mask-settings-${width}.png` });
+    await page.keyboard.press('Escape');
+  }
+  expect(await page.evaluate(async () => ({ ...backgroundWork, databases: await indexedDB.databases() })))
+    .toEqual({ opens: 0, scheduledSamples: 0, samples: 0, keys: [['KeyC', false], ['KeyB', false]], databases: [] });
+  expect(await page.evaluate(key => localStorage.getItem(key), globalKey)).toBeNull();
+
+  await dockClick(page, 'version');
+  await page.getByLabel('开关遮罩快捷键', { exact: true }).click();
+  await page.keyboard.press('c');
+  await saveSettings(page);
+  expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).shortcuts.capture, globalKey)).toBe('');
+  await page.reload();
+  await expect(dock.getByRole('button')).toHaveCount(4);
+  await page.keyboard.press('c');
+  await expect(page.locator('.bcm-mask')).toBeHidden();
+  await dockClick(page, 'version');
+  await page.getByRole('button', { name: '恢复默认快捷键' }).click();
+  await saveSettings(page);
+  expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).shortcuts.capture, globalKey)).toBe('');
+});
+
+test('extensions opt into capture and Fluent separately and preserve data when switched off', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.GM_getValue = (key, fallback) => sessionStorage.getItem(key) ?? fallback;
+    window.GM_setValue = (key, value) => sessionStorage.setItem(key, value);
+    window.syncRequests = [];
+    window.GM_xmlhttpRequest = options => {
+      syncRequests.push(options.method);
+      options.onload({ status: 200, finalUrl: options.url,
+        responseText: options.method === 'GET' ? '{"ok":true}' : '{"imported":1,"duplicates":0}' });
+    };
+    window.sampleCanvases = [];
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+      if (quality === 0.72) sampleCanvases.push(this);
+      return encode.call(this, callback, type, quality);
+    };
+  });
+  await bootStudy(page);
+  const dock = page.locator('.bcm-dock');
+  const notebook = page.locator('.bcm-notebook');
+  const panel = page.locator('.bcm-panel');
+  const study = page.getByLabel('启用场景记录库');
+  const fluent = page.getByLabel('启用本机 Fluent 同步');
+  const send = page.getByRole('button', { name: '发送到本机学习器', includeHidden: true });
+  await captureAndOpen(page);
+  await expect(dock.locator('[data-action="connect"]')).toBeHidden();
+  await expect(send).toBeHidden();
+  await expect(notebook.locator('.bcm-sync-controls')).toBeHidden();
+  expect(await page.evaluate(() => syncRequests)).toEqual([]);
+  await page.waitForFunction(() => sampleCanvases.length > 0);
+
+  await notebook.getByRole('button', { name: '设置' }).click();
+  await expandExtensions(page);
+  await study.uncheck();
+  await expect(panel.locator('[data-shortcut-action]:visible')).toHaveCount(3);
+  await fluent.check();
+  await expect(study).toBeChecked();
+  await expect(panel.locator('[data-shortcut-action]:visible')).toHaveCount(5);
+  await mkdir('artifacts', { recursive: true });
+  for (const [width, height] of [[1280, 850], [390, 780]]) {
+    await page.setViewportSize({ width, height });
+    for (const checkbox of [study, fluent, page.getByLabel('记录后自动发送')]) {
+      expect(await checkbox.boundingBox()).toMatchObject({ width: 18, height: 18 });
+    }
+    for (const area of [panel, notebook]) {
+      expect(await area.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    }
+    await panel.screenshot({ path: `artifacts/v3.3.0-extensions-${width}.png` });
+  }
+  await page.getByLabel('配对口令').fill('transition-code');
+  await page.getByRole('button', { name: '一键连接并开启自动同步' }).click();
+  await expect(panel.getByText('已连接本机 Fluent，新记录将自动同步。')).toBeVisible();
+  await expect(dock.getByRole('link', { name: '打开 Fluent ↗' })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => syncRequests)).toEqual(['GET', 'GET', 'POST']);
+  await saveSettings(page);
+  await expect(send).toBeVisible();
+
+  await notebook.getByRole('button', { name: '设置' }).click();
+  await expandExtensions(page);
+  await study.uncheck();
+  await expect(fluent).not.toBeChecked();
+  await expect(panel.locator('.bcm-pairing-body')).toBeHidden();
+  await saveSettings(page);
+  await expect(dock.getByRole('button')).toHaveCount(4);
+  await expect(dock.locator('[data-action="version"]')).toBeFocused();
+  await expect(notebook).toBeHidden();
+  expect(await page.evaluate(() => sampleCanvases.every(canvas => canvas.width === 0 && canvas.height === 0))).toBe(true);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  expect(await page.evaluate(() => syncRequests)).toEqual(['GET', 'GET', 'POST']);
+  await page.reload();
+  await expect(dock.getByRole('button')).toHaveCount(4);
+  await showPairing(page);
+  await expect(page.getByLabel('记录后自动发送')).toBeChecked();
+  await expect(panel.getByText('已保存配对口令。')).toBeVisible();
+  await saveSettings(page);
+  await dockClick(page, 'notebook');
+  await expect(page.locator('.bcm-note')).toHaveCount(1);
+  await expect(send).toBeVisible();
+});
+
+test('old local notes enable the library while old mask settings and an empty database stay in pure mode', async ({ page }) => {
+  await bootStudy(page);
+  const notebookButton = page.locator('[data-action="notebook"]');
+  const dock = page.locator('.bcm-dock');
+  await expect(notebookButton).toHaveText('记录库 0');
+  await page.evaluate(key => localStorage.setItem(key, '{"mode":"solid","blur":20}'), globalKey);
+  await page.reload();
+  await expect(page.locator('.bcm-mask')).toHaveClass(/bcm-solid/);
+  await expect(dock.getByRole('button')).toHaveCount(4);
+  await dockClick(page, 'version');
+  await expandExtensions(page);
+  await page.getByLabel('启用场景记录库').check();
+  await saveSettings(page);
+  await captureAndOpen(page);
+  await page.evaluate(key => localStorage.setItem(key, '{"mode":"solid","blur":20}'), globalKey);
+  await page.reload();
+  await expect(notebookButton).toHaveText('记录库 1');
+  await expect(dock.locator('[data-action="connect"]')).toBeHidden();
+  expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).studyTools, globalKey)).toBe(true);
+  await dockClick(page, 'notebook');
+  await expect(page.locator('.bcm-note')).toHaveCount(1);
+});
+
+test('GM4 upgrades a saved Fluent pairing and honors an explicit opt-out after reload', async ({ page }) => {
+  await page.addInitScript(({ syncKey }) => {
+    window.GM = {
+      async getValue(key, fallback) {
+        return sessionStorage.getItem(key) ?? (key === syncKey ? '{"base":"http://localhost:8082","token":"old-code"}' : fallback);
+      },
+      async setValue(key, value) { sessionStorage.setItem(key, value); },
+      async xmlHttpRequest() { throw new Error('Unexpected sync request'); },
+    };
+  }, { syncKey });
+  await boot(page);
+  const dock = page.locator('.bcm-dock');
+  await expect(dock.getByRole('link', { name: '打开 Fluent ↗' })).toBeVisible();
+  expect(await page.evaluate(key => JSON.parse(sessionStorage.getItem(key)), globalKey))
+    .toMatchObject({ studyTools: true, fluentSync: true });
+  await dockClick(page, 'version');
+  await expandExtensions(page);
+  await page.getByLabel('启用场景记录库').uncheck();
+  await saveSettings(page);
+  await page.reload();
+  await expect(dock.getByRole('button')).toHaveCount(4);
+  await dockClick(page, 'version');
+  await expandExtensions(page);
+  await expect(page.getByLabel('启用场景记录库')).not.toBeChecked();
+  await expect(page.getByLabel('启用本机 Fluent 同步')).not.toBeChecked();
+  await page.evaluate(key => {
+    sessionStorage.setItem(key, '{"studyTools":true,"fluentSync":true}');
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, globalKey);
+  await expect(page.getByLabel('启用本机 Fluent 同步')).toBeChecked();
+  await expect(dock.getByRole('link', { name: '打开 Fluent ↗' })).toBeVisible();
+});
+
 test('capture, safely edit, reload, search, delete and undo retain a committed image note', async ({ page }) => {
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
-  await boot(page);await captureAndOpen(page);
+  await bootStudy(page);await captureAndOpen(page);
   const input=page.locator('.bcm-note-input');
   await input.fill('<b>literal markup</b> tomorrow');
   await page.getByRole('button',{name:'关闭记录库',exact:true}).click();
@@ -50,10 +287,10 @@ test('capture, safely edit, reload, search, delete and undo retain a committed i
 });
 
 test('real IndexedDB backup downloads and imports into a fresh browser context', async ({ page, browser }) => {
-  await boot(page);await captureAndOpen(page);
+  await bootStudy(page);await captureAndOpen(page);
   const { path } = await downloadFile(page, 'JSON');
   const data=JSON.parse(await readFile(path,'utf8'));expect(data.notes).toHaveLength(1);expect(data.notes[0].imageUrl).toMatch(/^data:image\/jpeg/);
-  const context=await browser.newContext();const target=await context.newPage();await boot(target);await dockClick(target,'notebook');
+  const context=await browser.newContext();const target=await context.newPage();await bootStudy(target);await dockClick(target,'notebook');
   await target.locator('.bcm-notebook input[type=file]').setInputFiles(path);
   await expect(target.getByRole('region',{name:'备份导入预览'})).toBeVisible();
   await expect(target.locator('.bcm-note')).toHaveCount(0);
@@ -63,7 +300,7 @@ test('real IndexedDB backup downloads and imports into a fresh browser context',
 });
 
 test('scopes update across parts and all three formats download the requested records', async ({ page }) => {
-  await boot(page);
+  await bootStudy(page);
   await captureAndOpen(page);
   await expect(page.locator('.bcm-tag-series')).toHaveText('英语练习片段');
   await expect(page.locator('.bcm-tag-episode')).toHaveText('第一段');
@@ -126,7 +363,7 @@ test('scopes update across parts and all three formats download the requested re
 });
 
 test('native fullscreen retains shortcut access while its button is focused', async ({page}) => {
-  await boot(page);
+  await bootStudy(page);
   const fullscreenButton = page.getByRole('button', { name: '进入播放器全屏' });
   await fullscreenButton.click();
   await expect(fullscreenButton).toBeFocused();
@@ -140,7 +377,7 @@ test('native fullscreen retains shortcut access while its button is focused', as
 });
 
 test('defaults keep working on the progress slider and after focus returns to the toolbar', async ({ page }) => {
-  await boot(page);
+  await bootStudy(page);
   const slider = page.getByRole('slider', { name: '播放进度' });
   await slider.focus();
   await expect(slider).toBeFocused();
@@ -193,6 +430,7 @@ test('custom Space and arrow shortcuts yield to focused controls and work on the
   await page.addInitScript(() => localStorage.setItem('bili_caption_mask_v240_global',
     JSON.stringify({ shortcuts: { capture: 'Space', toggleMask: 'ArrowRight' } })));
   await boot(page);
+  await expect(page.locator('[data-action="notebook"]')).toBeVisible();
   const play = page.getByRole('button', { name: '播放 / 暂停' });
   const mask = page.locator('.bcm-mask');
   await play.focus();
@@ -213,7 +451,7 @@ test('custom Space and arrow shortcuts yield to focused controls and work on the
 });
 
 test('empty episode and search results do not download files', async ({ page }) => {
-  await boot(page);
+  await bootStudy(page);
   const downloads = [];
   page.on('download', download => downloads.push(download.suggestedFilename()));
   await dockClick(page, 'notebook');
@@ -237,7 +475,7 @@ test('empty episode and search results do not download files', async ({ page }) 
 });
 
 test('input focus and repeated keydown do not create duplicate captures; outside wheel is preserved', async ({page}) => {
-  await boot(page);await page.getByRole('textbox',{name:'评论',exact:true}).fill('ccccc');
+  await bootStudy(page);await page.getByRole('textbox',{name:'评论',exact:true}).fill('ccccc');
   await page.keyboard.press('c');
   const outside=await page.evaluate(()=>{const e=new WheelEvent('wheel',{bubbles:true,cancelable:true,altKey:true,deltaY:10});document.querySelector('.outside').dispatchEvent(e);return e.defaultPrevented;});
   expect(outside).toBe(false);
@@ -263,7 +501,7 @@ test('same-container navigation applies each video mask position immediately',as
 test('desktop and narrow layouts keep controls inside the viewport',async({page})=>{
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await boot(page);
+  await bootStudy(page);
   const dock = page.locator('.bcm-dock');
   await expect(dock).toHaveCSS('right', '176px');
   await expect(dock).toHaveCSS('z-index', '100');
@@ -277,28 +515,28 @@ test('desktop and narrow layouts keep controls inside the viewport',async({page}
   await page.keyboard.press('Escape');
   await dockClick(page, 'capture');
   await expect(page.locator('.bcm-notification')).toHaveText('已记录 00:42');
-  await page.screenshot({path:'artifacts/v3.2.1-desktop-player.png'});
+  await page.screenshot({path:'artifacts/v3.3.0-desktop-player.png'});
   await dockClick(page, 'notebook');
   await expect(page.locator('.bcm-note-image')).toBeVisible();
   await expect(page.locator('.bcm-notification')).toBeHidden();
-  await page.screenshot({path:'artifacts/v3.2.1-desktop.png'});
+  await page.screenshot({path:'artifacts/v3.3.0-desktop.png'});
   await page.setViewportSize({width:390,height:780});
   const notebook = page.locator('.bcm-notebook');
   await expect(notebook).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await expect(dock).toHaveCSS('top', '48px');
   expect(await notebook.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
   expect(await notebook.locator('.bcm-notebook-scroll').evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.2.1-narrow.png'});
+  await page.screenshot({path:'artifacts/v3.3.0-narrow.png'});
   await notebook.getByRole('button', { name: '设置' }).click();
   const panel = page.locator('.bcm-panel');
   await expect(panel).toHaveCSS('color-scheme', 'light');
   expect(await panel.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.2.1-narrow-settings.png'});
+  await page.screenshot({path:'artifacts/v3.3.0-narrow-settings.png'});
   expect(errors).toEqual([]);
 });
 
 test('a rejected IndexedDB write never announces success or leaves a phantom card',async({page})=>{
-  await boot(page);
+  await bootStudy(page);
   await page.evaluate(()=>{
     const original=IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put=function(...args){if(this.name==='notes')throw new DOMException('Test quota failure','QuotaExceededError');return original.apply(this,args);};
@@ -310,14 +548,14 @@ test('a rejected IndexedDB write never announces success or leaves a phantom car
 });
 
 test('plain and plaintext-only contenteditable fields keep single-letter typing',async({page})=>{
-  await boot(page);
+  await bootStudy(page);
   await page.evaluate(()=>{for(const value of ['', 'plaintext-only']){const input=document.createElement('div');input.setAttribute('contenteditable',value);input.setAttribute('aria-label',value||'plain');input.textContent='edit here';document.querySelector('.outside').append(input);}});
   for(const selector of ['[aria-label="plain"]','[contenteditable="plaintext-only"]']){await page.locator(selector).click();await page.keyboard.type('ccc');}
   await dockClick(page,'notebook');await expect(page.locator('.bcm-note')).toHaveCount(0);
 });
 
 test('typing inside shadow DOM comment box and reply box does not trigger shortcuts', async ({ page }) => {
-  await boot(page);
+  await bootStudy(page);
   await page.evaluate(() => {
     class MockComments extends HTMLElement {
       constructor() {
@@ -362,7 +600,7 @@ test('typing inside shadow DOM comment box and reply box does not trigger shortc
 });
 
 test('custom shortcuts can be recorded, conflict-checked, disabled, persisted and used', async ({ page }) => {
-  await boot(page);
+  await bootStudy(page);
   await dockClick(page, 'version');
   await expect(page.locator('.bcm-panel')).toBeVisible();
 
@@ -461,12 +699,11 @@ test('pairs locally, retries an offline send and skips acknowledged notes after 
     };
   });
   async function pairForManualSend() {
-    await dockClick(page, 'connect');
+    await showPairing(page);
     const code = page.getByLabel('配对口令');
-    await expect(code).toBeFocused();
     await code.fill('synthetic-pair-code');
     await page.getByRole('button', { name: '一键连接并开启自动同步' }).click();
-    await expect(page.getByText('已连接本机 Fluent，看剧按 C 将自动同步。')).toBeVisible();
+    await expect(page.getByText('已连接本机 Fluent，新记录将自动同步。')).toBeVisible();
     await page.getByLabel('记录后自动发送').uncheck();
     await page.getByRole('button', { name: '保存设置' }).click();
     await expect(page.locator('.bcm-panel')).toBeHidden();
@@ -499,12 +736,13 @@ test('saves the loopback address and auto-send preference before pairing', async
     window.GM_setValue = (key, value) => values.set(key, value);
   });
   await boot(page);
-  await dockClick(page, 'version');
+  await showPairing(page);
   await page.getByLabel('本机地址').fill('http://localhost:8768');
   await page.getByLabel('记录后自动发送').check();
   await page.getByRole('button', { name: '保存设置' }).click();
   await expect(page.locator('.bcm-notification')).toContainText('配对后才会自动发送');
   await dockClick(page, 'version');
+  await expandExtensions(page);
   await expect(page.getByLabel('本机地址')).toHaveValue('http://localhost:8768');
   await expect(page.getByLabel('记录后自动发送')).toBeChecked();
 });
@@ -515,7 +753,7 @@ test('GM4 pairs from one pasted code after saving and keeps compact controls on 
   const allowWrite = Promise.withResolvers();
   await page.exposeBinding('managerRead', (_, key, fallback) => values.get(key) ?? fallback);
   await page.exposeBinding('managerWrite', async (_, key, value) => {
-    if (!values.has(key)) {
+    if (key === syncKey && !values.has(key)) {
       writeStarted.resolve();
       await allowWrite.promise;
     }
@@ -536,6 +774,8 @@ test('GM4 pairs from one pasted code after saving and keeps compact controls on 
     };
   });
   await boot(page);
+  await showPairing(page);
+  await saveSettings(page);
   await dockClick(page, 'connect');
   const panel = page.locator('.bcm-panel');
   const code = page.getByLabel('配对口令');
@@ -551,7 +791,7 @@ test('GM4 pairs from one pasted code after saving and keeps compact controls on 
     expect(checkboxWidth).toBe(18);
     expect(checkboxHeight).toBe(18);
     expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-    await panel.screenshot({ path: `artifacts/v3.2.1-pairing-${width}.png` });
+    await panel.screenshot({ path: `artifacts/v3.3.0-pairing-${width}.png` });
   }
   await base.fill('http://localhost:8777');
   await code.fill('http://localhost:8082#gm4-pair-code');
@@ -561,7 +801,7 @@ test('GM4 pairs from one pasted code after saving and keeps compact controls on 
     await expect(page.getByText('正在保存配对口令…')).toBeVisible();
     expect(await page.evaluate(() => window.pairingPings)).toEqual([]);
   } finally { allowWrite.resolve(); }
-  await expect(page.getByText('已连接本机 Fluent，看剧按 C 将自动同步。')).toBeVisible();
+  await expect(page.getByText('已连接本机 Fluent，新记录将自动同步。')).toBeVisible();
   await expect(auto).toBeChecked();
   await expect(base).toHaveValue('http://localhost:8082');
   await expect(code).toHaveValue('');
@@ -574,6 +814,8 @@ test('GM4 pairs from one pasted code after saving and keeps compact controls on 
   await expect(dock.getByRole('link', { name: '打开 Fluent ↗' })).toHaveAttribute('href', 'http://localhost:8082/bridge?tab=scenes');
   await page.reload();
   await dockClick(page, 'version');
+  await expandExtensions(page);
+  await expect(page.getByLabel('启用本机 Fluent 同步')).toBeChecked();
   await expect(auto).toBeChecked();
   await expect(code).toHaveValue('');
   await page.getByRole('button', { name: '清除配对' }).click();
@@ -588,12 +830,14 @@ test('GM4 pairs from one pasted code after saving and keeps compact controls on 
   await expect(auto).toBeChecked();
   await page.evaluate(() => { window.fluentReachable = true; });
   await page.getByRole('button', { name: '测试连接', exact: true }).click();
-  await expect(page.getByText('已连接本机 Fluent，看剧按 C 将自动同步。')).toBeVisible();
+  await expect(page.getByText('已连接本机 Fluent，新记录将自动同步。')).toBeVisible();
 });
 
 test('identifies missing GM permissions before attempting to pair', async ({ page }) => {
   await page.addInitScript(() => { window.GM_getValue = (_, fallback) => fallback; });
   await boot(page);
+  await showPairing(page);
+  await saveSettings(page);
   await dockClick(page, 'connect');
   const diagnostic = page.locator('.bcm-pairing-diagnostic');
   await expect(diagnostic).toContainText('GM_setValue / GM.setValue');

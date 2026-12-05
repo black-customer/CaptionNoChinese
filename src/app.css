@@ -252,6 +252,45 @@
 .bcm-shortcut-section legend { padding: 0 8px 0 0; font-size: 15px; font-weight: 650; }
 .bcm-shortcut-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .bcm-panel .bcm-shortcut-hint { margin: 0; font-size: 12px; }
+.bcm-extensions {
+  margin-top: 16px;
+  border: 1px solid var(--bcm-line);
+  border-radius: 8px;
+  background: var(--bcm-subtle);
+}
+.bcm-extensions > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+.bcm-extensions > summary::-webkit-details-marker { display: none; }
+.bcm-extensions > summary::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border: solid var(--bcm-muted);
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+.bcm-extensions[open] > summary::before { transform: rotate(45deg); }
+.bcm-extensions-body { display: grid; gap: 8px; padding: 0 10px 10px; }
+.bcm-extension-card {
+  min-width: 0;
+  padding: 6px 10px 10px;
+  border: 1px solid var(--bcm-line);
+  border-radius: 6px;
+  background: var(--bcm-bg);
+}
+.bcm-panel .bcm-extension-card > p { margin: 0; font-size: 12px; }
+.bcm-pairing-body { min-width: 0; }
 .bcm-pairing { margin-top: 12px; }
 .bcm-pairing > * + * { margin-top: 8px; }
 .bcm-pairing-field { display: grid; gap: 4px; }
@@ -315,4 +354,6 @@
   .bcm-shortcut-row { grid-template-columns: minmax(0, 1fr) minmax(0, 55%); }
   .bcm-pairing .bcm-panel-actions .bcm-primary { flex-basis: 100%; }
 }
-@media (prefers-reduced-motion: reduce) { .bcm-dock { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .bcm-dock, .bcm-extensions > summary::before { transition: none; }
+}

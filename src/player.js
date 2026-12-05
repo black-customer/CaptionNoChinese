@@ -220,7 +220,7 @@ function parseJsonScript(text) {
     return null;
 }
 
-export function createPlayerAdapter({ window = globalThis.window, document = window?.document } = {}) {
+export function createPlayerAdapter({ window = globalThis.window, document = window?.document, preCaptureEnabled = true } = {}) {
     if (!window || !document) throw new Error('播放器需要浏览器 window 和 document');
     const listeners = new Set();
     const cleanups = [];
@@ -241,7 +241,7 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
     let identityDirty = true;
     let preCapture = null;
     let preCaptureTimer = null;
-    let encodingFrame = false;
+    let preCaptureActive = preCaptureEnabled;
     let pageHidden = false;
 
     function queryAll(root, selector) {
@@ -452,7 +452,7 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
 
     function updatePreCapture(snapshot) {
         const media = snapshot?.media;
-        if (pageHidden || document.hidden || !ready(snapshot) || !snapshot.drawable ||
+        if (!preCaptureActive || pageHidden || document.hidden || !ready(snapshot) || !snapshot.drawable ||
             media.paused || media.ended || media.seeking) {
             clearPreCapture();
             return;
@@ -467,20 +467,27 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
         if (!preCapture.blocked && preCaptureTimer === null) preCaptureTimer = setTimer(sampleFrame, PRE_CAPTURE_INTERVAL);
     }
 
+    function setPreCaptureEnabled(enabled) {
+        if (disposed || preCaptureActive === enabled) return;
+        preCaptureActive = enabled;
+        if (enabled) updatePreCapture(getCurrent());
+        else clearPreCapture();
+    }
+
     function sampleFrame() {
         preCaptureTimer = null;
         const previous = preCapture;
         updatePreCapture(getCurrent());
-        if (!previous || preCapture !== previous || encodingFrame) return;
+        if (!previous || preCapture !== previous || previous.encoding) return;
         const { media, drawable, frames } = previous;
         const time = media.currentTime;
         if (!Number.isFinite(time) || time < 0 || frames.at(-1)?.time === time) return;
         try {
             const canvas = previous.canvas ??= document.createElement('canvas');
             drawFrame(canvas, drawable, 640, 640);
-            encodingFrame = true;
+            previous.encoding = true;
             canvas.toBlob(blob => {
-                encodingFrame = false;
+                previous.encoding = false;
                 if (preCapture !== previous) return;
                 if (!blob || blob.type !== 'image/jpeg' || !blob.size || blob.size >= PRE_CAPTURE_BYTES) return;
                 frames.push({ time, imageBlob: blob });
@@ -489,7 +496,7 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
                 }
             }, 'image/jpeg', 0.72);
         } catch (error) {
-            encodingFrame = false;
+            previous.encoding = false;
             if (error.code === 'FRAME_UNAVAILABLE') return;
             previous.blocked = true;
             clearTimer(preCaptureTimer);
@@ -770,5 +777,5 @@ export function createPlayerAdapter({ window = globalThis.window, document = win
         } catch { /* Read-only host objects still have DOM and media event recovery. */ }
     }
     inspect();
-    return { getCurrent, getTime, capture, seek, resumePendingSeek, getVideoRect, subscribe, dispose };
+    return { getCurrent, getTime, capture, seek, resumePendingSeek, getVideoRect, subscribe, setPreCaptureEnabled, dispose };
 }

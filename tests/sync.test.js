@@ -164,3 +164,34 @@ test('catch-up probes only when needed and resumes from committed receipts after
     pairing.token = 'new-pairing';
     assert.equal((await sync.status()).pending, 2);
 });
+
+test('turning off Fluent during a probe stops queued sends and hides sync status', async () => {
+    let enabled = true;
+    const started = Promise.withResolvers();
+    const finishProbe = Promise.withResolvers();
+    const sent = [];
+    const sync = createSync({
+        enabled: () => enabled,
+        read: () => ({ base: 'http://localhost:8082', token: 'paired', auto: true }),
+        repo: {
+            listPendingSync: async () => ['note'],
+            getSyncReceipt: async () => null,
+            syncNote: async id => ({ id }),
+        },
+        async request({ method, url }) {
+            sent.push(method);
+            started.resolve();
+            await finishProbe.promise;
+            return { status: 200, finalUrl: url, responseText: '{"ok":true}' };
+        },
+    });
+    const catchingUp = sync.syncPending();
+    await started.promise;
+    enabled = false;
+    finishProbe.resolve();
+    await catchingUp;
+    await sync.syncPending();
+    await assert.rejects(sync.push(['note']), /同步已关闭/);
+    assert.equal(await sync.status(), null);
+    assert.deepEqual(sent, ['GET']);
+});

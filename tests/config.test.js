@@ -81,7 +81,7 @@ test('config defaults are independent snapshots and geometry remains inside the 
     const store = createConfigStore({ localStorage });
     const defaults = store.get('one');
     assert.deepEqual(defaults, {
-        enabled: true, left: 15, top: 84, width: 70, height: 7.2, blur: 14, mode: 'blur',
+        enabled: true, left: 15, top: 84, width: 70, height: 7.2, blur: 14, mode: 'blur', studyTools: false, fluentSync: false,
         shortcuts: { ...DEFAULT_SHORTCUTS }
     });
     defaults.left = 0;
@@ -106,6 +106,42 @@ test('legacy config is a read-only fallback, including per-series geometry', () 
     assert.equal(store.get('one').top, 55);
     assert.equal(localStorage.getItem(LEGACY_KEY), legacy);
     assert.deepEqual(localStorage.writes, [`${SERIES_PREFIX}one`]);
+});
+
+test('feature choices are explicit, enforce the Fluent dependency, and survive later mask changes', () => {
+    const localStorage = memoryStorage({ [GLOBAL_KEY]: '{"studyTools":"false"}' });
+    const store = createConfigStore({ localStorage });
+    assert.equal(store.hasSavedFeature('studyTools'), false);
+    assert.equal(store.hasSavedFeature('fluentSync'), false);
+    store.patch('one', { blur: 20 });
+    assert.equal(store.hasSavedFeature('fluentSync'), false);
+    assert.throws(() => store.patch('one', { studyTools: 1 }), /开关值/);
+    assert.throws(() => store.patch('one', { studyTools: false, fluentSync: true }), /启用场景记录库/);
+    assert.equal(store.patch('one', { fluentSync: true }).studyTools, true);
+    assert.equal(store.hasSavedFeature('studyTools'), true);
+    assert.equal(store.hasSavedFeature('fluentSync'), true);
+    assert.equal(store.hasSavedFeature('enabled'), false);
+    assert.equal(store.patch('one', { fluentSync: false }).studyTools, true);
+    store.patch('one', { fluentSync: true });
+    assert.equal(store.patch('one', { studyTools: false }).fluentSync, false);
+    assert.equal(store.patch('one', { enabled: false }).studyTools, false);
+    localStorage.setItem(GLOBAL_KEY, '{"fluentSync":true}');
+    assert.equal(store.get('one').studyTools, true);
+});
+
+test('only valid non-default study bindings count as past use, without saving settings', () => {
+    for (const [data, expected] of [
+        [{ shortcuts: DEFAULT_SHORTCUTS }, false],
+        [{ shortcuts: V250_KEYS, singleKeys: true }, false],
+        [{ shortcuts: { capture: '', notebook: 'invalid' } }, false],
+        [{ shortcuts: { toggleMask: 'C', capture: 'c' } }, false],
+        [{ shortcuts: { notebook: 'alt + j' } }, true],
+        [{ shortcuts: { capture: 'Alt+S' } }, true],
+    ]) {
+        const localStorage = memoryStorage({ [GLOBAL_KEY]: JSON.stringify(data) });
+        assert.equal(createConfigStore({ localStorage }).hasCustomizedStudyShortcut(), expected);
+        assert.deepEqual(localStorage.writes, []);
+    }
 });
 
 test('two instances editing different series retain both configurations without a shared object write', () => {

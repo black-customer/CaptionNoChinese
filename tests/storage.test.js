@@ -62,6 +62,44 @@ function abortableFactory(factory) {
     return control;
 }
 
+test('history probing skips open on fresh installs and leaves no database without databases()', async t => {
+    const { indexedDB, repository } = repoFixture();
+    t.after(() => repository.close());
+    const original = indexedDB.open.bind(indexedDB);
+    const list = indexedDB.databases.bind(indexedDB);
+    let opens = 0;
+    indexedDB.open = (...args) => { opens++; return original(...args); };
+    assert.equal(await repository.hasStoredNotes(), false);
+    assert.equal(opens, 0);
+    indexedDB.databases = undefined;
+    assert.equal(await repository.hasStoredNotes(), false);
+    assert.equal(opens, 1);
+    assert.deepEqual(await list(), []);
+});
+
+test('history probing reads existing notes and legacy copies without importing or upgrading', async t => {
+    const stored = JSON.stringify({ 'season-1': [note()] });
+    const { indexedDB, repository } = repoFixture({ gmGet: async key => key === LEGACY_KEY ? stored : null });
+    t.after(() => repository.close());
+    assert.equal(await repository.hasStoredNotes(), true);
+    assert.deepEqual(await indexedDB.databases(), []);
+    await repository.ready();
+    assert.equal(await repository.hasStoredNotes(), true);
+    await repository.remove('note-1');
+    assert.equal(await repository.hasStoredNotes(), false);
+
+    const oldFactory = new IDBFactory();
+    const old = await rawOpen(oldFactory, 1, (db, tx) => {
+        db.createObjectStore('notes', { keyPath: 'id' });
+        tx.objectStore('notes').put(note());
+    });
+    old.close();
+    const oldRepo = createRepository({ indexedDB: oldFactory, localStorage: null });
+    t.after(() => oldRepo.close());
+    assert.equal(await oldRepo.hasStoredNotes(), true);
+    assert.equal((await oldFactory.databases())[0].version, 1);
+});
+
 test('optional scene context survives notes, sync and v1 backup round trips alongside old cards', async t => {
     const { repository } = repoFixture();
     const { repository: restored } = repoFixture();

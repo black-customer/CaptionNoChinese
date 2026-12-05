@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    CORE_SHORTCUT_IDS,
+    STUDY_SHORTCUT_IDS,
     DEFAULT_SHORTCUTS,
     eventToShortcut,
     findShortcutConflict,
@@ -29,6 +31,17 @@ test('normalizeShortcut canonicalizes modifier order, aliases, empty string and 
     assert.equal(normalizeShortcut('Ctrl+Ctrl+A'), null);
     assert.equal(normalizeShortcut('InvalidKey'), null);
     assert.equal(normalizeShortcut(123), null);
+});
+
+test('shortcut conflicts can be restricted to active feature groups', () => {
+    assert.deepEqual(CORE_SHORTCUT_IDS, ['toggleMask', 'editMask', 'peek']);
+    assert.deepEqual(STUDY_SHORTCUT_IDS, ['capture', 'notebook']);
+    const shortcuts = { ...DEFAULT_SHORTCUTS, toggleMask: 'C', editMask: 'Alt+B' };
+    assert.equal(findShortcutConflict(shortcuts).first.feature, 'core');
+    assert.equal(findShortcutConflict(shortcuts).second.feature, 'study');
+    assert.equal(findShortcutConflict(shortcuts, CORE_SHORTCUT_IDS), null);
+    assert.equal(findShortcutConflict({ ...shortcuts, editMask: 'C' }, new Set(CORE_SHORTCUT_IDS)).second.id, 'editMask');
+    assert.equal(findShortcutConflict(shortcuts, []), null);
 });
 
 test('eventToShortcut and matchesShortcut handle physical codes (including macOS Option keys) and synthetic events', () => {

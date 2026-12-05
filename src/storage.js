@@ -336,19 +336,72 @@ export function createRepository(options = {}) {
         });
     }
 
+    async function readLegacySources({ strict = true } = {}) {
+        const sources = [];
+        try {
+            if (typeof options.gmGet === 'function') sources.push(await options.gmGet(LEGACY_KEY, null));
+        } catch (error) {
+            if (strict) throw storageError(error, '无法读取历史卡片，原数据已保留');
+        }
+        try {
+            let local = options.localStorage;
+            if (local === undefined) local = globalThis.localStorage;
+            if (local) sources.push(local.getItem(LEGACY_KEY));
+        } catch (error) {
+            if (strict) throw storageError(error, '无法读取历史卡片，原数据已保留');
+        }
+        return sources;
+    }
+
+    async function hasStoredNotes() {
+        const sources = await readLegacySources({ strict: false });
+        const hasLegacyNotes = sources.some(raw => {
+            try {
+                const map = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                return Object.values(map ?? {}).some(notes => Array.isArray(notes) && notes.length > 0);
+            } catch { return false; }
+        });
+        if (!idb) return hasLegacyNotes;
+        let databases;
+        try { databases = await idb.databases?.(); } catch { /* The read-only probe below also works without a database list. */ }
+        if (databases && !databases.some(database => database.name === DB_NAME)) return hasLegacyNotes;
+
+        // Probe existing data without upgrading the schema or importing the legacy backup.
+        return new Promise((resolve, reject) => {
+            const request = idb.open(DB_NAME);
+            let missing = false;
+            request.onupgradeneeded = () => { missing = true; request.transaction.abort(); };
+            request.onerror = () => {
+                if (missing) resolve(hasLegacyNotes);
+                else reject(storageError(request.error, '无法检查历史卡片'));
+            };
+            request.onsuccess = () => {
+                const database = request.result;
+                const stores = ['notes', 'meta'].filter(name => database.objectStoreNames.contains(name));
+                if (!stores.length) { database.close(); resolve(hasLegacyNotes); return; }
+                const tx = database.transaction(stores, 'readonly');
+                let count = 0, migrated = false;
+                tx.oncomplete = () => { database.close(); resolve(count > 0 || (hasLegacyNotes && !migrated)); };
+                tx.onabort = () => { database.close(); reject(storageError(tx.error, '无法检查历史卡片')); };
+                if (stores.includes('notes')) {
+                    const countRequest = tx.objectStore('notes').count();
+                    countRequest.onsuccess = () => { count = countRequest.result; };
+                }
+                if (hasLegacyNotes && stores.includes('meta')) {
+                    const marker = tx.objectStore('meta').getKey(MIGRATION_KEY);
+                    marker.onsuccess = () => { migrated = marker.result !== undefined; };
+                }
+            };
+        });
+    }
+
     async function migrateLegacy() {
         const alreadyDone = await transaction(['meta'], 'readonly', (tx, set) => {
             const request = tx.objectStore('meta').get(MIGRATION_KEY);
             request.onsuccess = () => set(Boolean(request.result));
         });
         if (alreadyDone) return;
-        const sources = [];
-        try {
-            if (typeof options.gmGet === 'function') sources.push(await options.gmGet(LEGACY_KEY, null));
-            let local = options.localStorage;
-            if (local === undefined) local = globalThis.localStorage;
-            if (local) sources.push(local.getItem(LEGACY_KEY));
-        } catch (error) { throw storageError(error, '无法读取历史卡片，原数据已保留'); }
+        const sources = await readLegacySources();
         const entries = new Map();
         for (const raw of sources) {
             if (!raw) continue;
@@ -638,6 +691,6 @@ export function createRepository(options = {}) {
     }
 
     function close() { closed = true; db?.close(); db = null; }
-    return { ready, list, get, save, update, remove, restore, count, exportBackup, previewImport, importBackup, close,
+    return { ready, hasStoredNotes, list, get, save, update, remove, restore, count, exportBackup, previewImport, importBackup, close,
         getSyncReceipt, listPendingSync, markSynced, syncNote };
 }

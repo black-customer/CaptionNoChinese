@@ -156,8 +156,8 @@ function exportHtml({ notes, exportedAt }, scopeLabel) {
 }
 
 /** Non-modal notebook. The caller owns attachment and fullscreen placement. */
-export function createNotebook({ repo, player, notify = () => {}, version = '3.2.1',
-    onChange = () => {}, onOpen, onHelp, onSettings, onSync, syncControls }) {
+export function createNotebook({ repo, player, notify = () => {}, version = '3.3.0',
+    onChange = () => {}, onOpen, onHelp, onSettings, onSync, syncControls, syncEnabled = false }) {
     let opened = false;
     let disposed = false;
     let offset = 0;
@@ -196,10 +196,14 @@ export function createNotebook({ repo, player, notify = () => {}, version = '3.2
     }
     const importButton = button('导入备份', () => fileInput.click());
     headerActions.append(importButton);
-    if (onSync) {
-        const syncButton = button('发送到本机学习器', event => {
-            if (event.isTrusted) void sendToDesktop(syncButton);
-        });
+    const syncButton = onSync && button('发送到本机学习器', event => {
+        if (event.isTrusted && !syncButton.hidden) void sendToDesktop(syncButton);
+    });
+    function setSyncEnabled(enabled) {
+        if (syncButton) syncButton.hidden = !enabled;
+    }
+    if (syncButton) {
+        setSyncEnabled(syncEnabled);
         headerActions.append(syncButton);
     }
     const utilities = node('div', 'bcm-header-tools');
@@ -673,7 +677,8 @@ export function createNotebook({ repo, player, notify = () => {}, version = '3.2
         await refresh();
     }
 
-    function close() {
+    function close({ immediate = false } = {}) {
+        if (immediate) { element.hidden = true; element.inert = true; }
         if (closing) return closing;
         if (!opened) return Promise.resolve();
         closing = (async () => {
@@ -685,7 +690,9 @@ export function createNotebook({ repo, player, notify = () => {}, version = '3.2
             clearTimeout(searchTimer);
             element.hidden = true;
             element.inert = true;
-            if (returnFocus?.isConnected && typeof returnFocus.focus === 'function') returnFocus.focus({ preventScroll: true });
+            if (!immediate && returnFocus?.isConnected && !returnFocus.closest?.('[hidden], [inert]')) {
+                returnFocus.focus({ preventScroll: true });
+            }
             if (!saved) notify('备注尚未保存，草稿保留在当前页面。请重新打开记录库重试。');
         })().finally(() => { closing = null; });
         return closing;
@@ -705,5 +712,6 @@ export function createNotebook({ repo, player, notify = () => {}, version = '3.2
         element.remove();
     }
 
-    return { element, open, close, toggle: () => opened ? close() : open(), refresh, refreshSource, dispose, isOpen: () => opened, flushDrafts };
+    return { element, open, close, toggle: () => opened ? close() : open(), refresh, refreshSource, dispose,
+        isOpen: () => opened, flushDrafts, setSyncEnabled };
 }

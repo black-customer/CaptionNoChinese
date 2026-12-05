@@ -27,7 +27,7 @@ export function parseSyncCode(raw, base = DEFAULT_SYNC_BASE) {
     };
 }
 
-export function createSync({ repo, read, request }) {
+export function createSync({ repo, read, request, enabled = () => true }) {
     let pending = Promise.resolve();
     let catchingUp = null;
     let catchUpRequested = false;
@@ -43,6 +43,7 @@ export function createSync({ repo, read, request }) {
     }
 
     function send({ base, token }, endpoint, notes) {
+        if (!enabled()) throw new Error('本机 Fluent 同步已关闭');
         if (typeof request !== 'function') throw new Error('缺少 GM_xmlhttpRequest / GM.xmlHttpRequest 权限');
         const url = base + '/api/captures/scenes/' + endpoint;
         const headers = { 'X-Scene-Sync-Token': token };
@@ -143,6 +144,7 @@ export function createSync({ repo, read, request }) {
 
     function push(ids) {
         return enqueue(async () => {
+            if (!enabled()) throw new Error('本机 Fluent 同步已关闭');
             const options = pairing();
             return deliver(options, await pairingScope(options), ids);
         });
@@ -155,7 +157,7 @@ export function createSync({ repo, read, request }) {
                 catchUpRequested = false;
                 try {
                     const options = pairing();
-                    if (!options.auto) return;
+                    if (!enabled() || !options.auto) return;
                     const scope = await pairingScope(options);
                     const ids = await repo.listPendingSync(scope);
                     if (!ids.length) continue;
@@ -168,7 +170,7 @@ export function createSync({ repo, read, request }) {
     }
 
     async function status() {
-        if (!read()?.token) return null;
+        if (!enabled() || !read()?.token) return null;
         const options = pairing();
         const ids = await repo.listPendingSync(await pairingScope(options));
         return { href: options.base + '/bridge?tab=scenes', pending: ids.length };

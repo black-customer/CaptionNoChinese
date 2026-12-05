@@ -4,7 +4,8 @@ import { createConfigStore, DEFAULT_SYNC_BASE } from './config.js';
 import { createNotebook } from './notebook.js';
 import { createSync, normalizeSyncBase, parseSyncCode } from './sync.js';
 import { getDeepActiveElement, isEditableEvent as editable } from './editable.js';
-import { DEFAULT_SHORTCUTS, SHORTCUT_ACTIONS, eventToShortcut, findShortcutConflict, formatShortcut, matchesPeekRelease } from './shortcuts.js';
+import { CORE_SHORTCUT_IDS, DEFAULT_SHORTCUTS, SHORTCUT_ACTIONS, STUDY_SHORTCUT_IDS,
+  eventToShortcut, findShortcutConflict, formatShortcut, matchesPeekRelease } from './shortcuts.js';
 import appStyles from './app.css';
 import notebookStyles from './notebook.css';
 
@@ -52,13 +53,17 @@ function start() {
   const missingGrants = [...missingStorage, ...(!request ? ['GM_xmlhttpRequest / GM.xmlHttpRequest'] : [])];
   const repo = createRepository({ localStorage: local, gmGet: gmGet ?? gmGetAsync });
   const settings = createConfigStore({ localStorage: local, gmGet, gmSet, gmGetAsync, gmSetAsync });
-  const sync = createSync({ repo, read: settings.getSync, request });
-  const player = createPlayerAdapter({ window, document });
+  const sync = createSync({ repo, read: settings.getSync, request, enabled: isFluentEnabled });
+  const player = createPlayerAdapter({ window, document, preCaptureEnabled: false });
   let snapshot = null, config, container, mask, dock, resizeObserver, mountAbort;
   let edit = false, peek = false, wheeling = false, captureBusy = false, initialized = false;
   let hideTimer, wheelTimer, saveTimer, toastTimer, frame, drag, configSeries;
-  let countGeneration = 0, panelReturnFocus;
+  let countGeneration = 0, panelReturnFocus, refreshPanelFeatures;
   let syncGeneration = 0, syncView = null, dockSync = null, dockConnect = null;
+  let inferredStudyTools = false, inferredFluentSync = false;
+  let studyEnabled = false, fluentEnabled = false, featureRevision = 0;
+  function isStudyEnabled() { return studyEnabled; }
+  function isFluentEnabled() { return fluentEnabled; }
   let geometryDirty = false, enabledRevision = 0;
   const notification = el('div', 'bcm-notification'); notification.hidden = true;
   notification.setAttribute('role', 'status'); notification.setAttribute('aria-live', 'polite');
@@ -109,7 +114,7 @@ function start() {
   }
   function renderSyncStatus(group) {
     if (!group) return;
-    group.hidden = !syncView;
+    group.hidden = !isFluentEnabled() || !syncView;
     const [badge, link] = group.children;
     badge.hidden = !syncView?.pending;
     const label = syncView?.pending ? `待同步 ${syncView.pending}` : '';
@@ -119,17 +124,19 @@ function start() {
   }
   const notebookSync = syncControls();
   async function refreshSyncStatus() {
+    if (!isFluentEnabled()) return;
     const generation = ++syncGeneration;
     const status = await sync.status().catch(() => null);
     if (generation !== syncGeneration) return;
     syncView = status;
     renderSyncStatus(notebookSync);
-    renderSyncStatus(dockSync);
-    if (dockConnect) dockConnect.hidden = Boolean(syncView);
+    renderDockFeatures();
   }
   async function catchUp() {
+    if (!isFluentEnabled()) return;
     try {
       await settings.readySync();
+      if (!isFluentEnabled()) return;
       void refreshSyncStatus();
       if (request && settings.getSync().auto && !document.hidden) await sync.syncPending().then(refreshSyncStatus);
     } catch { /* The background sync may finish after the page closes. */ }
@@ -139,13 +146,14 @@ function start() {
   function closePanel() {
     panel.hidden = true; panel.inert = true;
     panel.replaceChildren();
-    if (panelReturnFocus?.isConnected) {
-      const target = panelReturnFocus.hidden ? dock?.querySelector('[data-action="version"]') : panelReturnFocus;
-      target?.focus();
-    }
+    refreshPanelFeatures = undefined;
+    const target = panelReturnFocus?.isConnected && !panelReturnFocus.closest('[hidden], [inert]') ?
+      panelReturnFocus : dock?.querySelector('[data-action="version"]');
+    target?.focus();
     wakeDock();
   }
   function showPanel(title) {
+    refreshPanelFeatures = undefined;
     panelReturnFocus = getDeepActiveElement(); panel.replaceChildren(el('h2', '', title));
     panel.setAttribute('aria-label', title);
     panel.hidden = false; panel.inert = false; panel.scrollTop = 0; wakeDock();
@@ -153,22 +161,28 @@ function start() {
   function showHelp() {
     const shortcuts = settings.get(snapshot?.identity.seriesId).shortcuts;
     showPanel('操作帮助');
-    const captureHint = shortcuts.capture ? `按 ${formatShortcut(shortcuts.capture)}` : '点击「记录」';
-    panel.append(el('p', '', `看剧时${captureHint}即可静默记录。看完一集，打开记录库回听、写备注，再导出 JSON 或 Markdown。`));
+    panel.append(el('p', '', '用遮罩盖住内嵌双语字幕中的中文。悬停或按住查看键可临时看中文，双击遮罩可拖动或调整大小。遮罩位置按剧集保存。'));
     const list = el('dl');
-    for (const { id, label } of SHORTCUT_ACTIONS) {
+    for (const { id, label, feature } of SHORTCUT_ACTIONS) {
+      if (feature === 'study' && !isStudyEnabled()) continue;
       const description = el('dd');
       description.append(el('kbd', '', formatShortcut(shortcuts[id])));
       if (id === 'peek') description.append(' 也可悬停在遮罩上');
       list.append(el('dt', '', label), description);
     }
     list.append(el('dt', '', '微调遮罩高度'), el('dd', '', '在播放器内按 Alt + 滚轮'));
-    panel.append(list, el('p', '', '记录保存在当前浏览器。JSON 含截图并可重新导入，Markdown 用于整理文字，HTML 可离线查看截图和备注。'));
+    panel.append(list);
+    if (isStudyEnabled()) {
+      const hint = shortcuts.capture ? `按 ${formatShortcut(shortcuts.capture)}` : '点击「记录」';
+      panel.append(el('p', '', `看剧时${hint}即可记录。打开记录库可回听、写备注和导出。JSON 可重新导入，HTML 可离线查看截图，Markdown 便于整理文字。`));
+    } else {
+      panel.append(el('p', '', '如需截图记录与导出，可在设置底部的「扩展功能」中开启。'));
+    }
     const done = button('关闭', closePanel, 'bcm-primary'); panel.append(done); done.focus();
   }
-  function pairingSettings() {
-    const section = el('fieldset', 'bcm-shortcut-section bcm-pairing');
-    section.append(el('legend', '', '同步到本机 Fluent'));
+  function pairingSettings(enableSync) {
+    const section = el('fieldset', 'bcm-shortcut-section bcm-pairing bcm-pairing-body');
+    section.setAttribute('aria-label', 'Fluent 配对');
     const intro = el('p', 'bcm-shortcut-hint', '从 Fluent 的「看剧采集」复制连接口令。');
     const diagnostic = el('p', 'bcm-pairing-diagnostic');
     if (missingGrants.length) {
@@ -221,15 +235,15 @@ function start() {
     }
     async function connectFluent() {
       const draft = parseSyncCode(codeInput.value, baseInput.value);
-      codeInput.value = '';
       setStatus('正在保存配对口令…');
-      const pairing = await settings.setSync({ ...draft, auto: true });
+      await enableSync(draft);
+      codeInput.value = '';
+      const pairing = settings.getSync();
       applySaved(pairing);
-      void refreshSyncStatus();
       setStatus('已保存，正在测试连接…');
       try {
         await sync.ping(pairing);
-        setStatus('已连接本机 Fluent，看剧按 C 将自动同步。', 'success');
+        setStatus('已连接本机 Fluent，新记录将自动同步。', 'success');
         void catchUp();
       } catch (error) {
         setStatus(`配对已保存。${error.message}。`, 'error');
@@ -239,7 +253,7 @@ function start() {
     const test = button('测试连接', event => run(event, async () => {
       setStatus('正在测试连接…');
       await sync.ping();
-      setStatus(settings.getSync().auto ? '已连接本机 Fluent，看剧按 C 将自动同步。' : '已连接本机 Fluent。', 'success');
+      setStatus(settings.getSync().auto ? '已连接本机 Fluent，新记录将自动同步。' : '已连接本机 Fluent。', 'success');
       void catchUp();
     }));
     const clear = button('清除配对', event => run(event, async () => {
@@ -259,9 +273,14 @@ function start() {
     section.append(intro, codeLabel, actions, status, baseLabel, autoLabel);
     const initial = settings.getSync();
     applySaved(initial);
-    Promise.resolve(settings.readySync()).then(() => {
-      if (!busy && baseInput.value === initial.base && autoInput.checked === initial.auto) applySaved(settings.getSync());
-    }).catch(fail);
+    let loaded = false;
+    function load() {
+      if (loaded) return;
+      loaded = true;
+      Promise.resolve(settings.readySync()).then(() => {
+        if (!busy && baseInput.value === initial.base && autoInput.checked === initial.auto) applySaved(settings.getSync());
+      }).catch(fail);
+    }
 
     async function savePreferences() {
       await settings.readySync();
@@ -272,44 +291,45 @@ function start() {
       if (saved.token && base !== saved.base) {
         throw new Error('更换本机地址时，请粘贴对应的配对口令并连接。');
       }
-      const pairing = await settings.setSync({ base, token: saved.token, auto: autoInput.checked });
-      void catchUp();
-      return pairing;
+      return settings.setSync({ base, token: saved.token, auto: autoInput.checked });
     }
-    return { section, focus: () => (codeInput.disabled ? diagnostic : codeInput).focus(), savePreferences, setStatus };
+    return { section, load, focus: () => (codeInput.disabled ? diagnostic : codeInput).focus(), savePreferences, setStatus };
   }
 
   function showSettings({ focusPairing = false } = {}) {
     if (!snapshot) return;
-    config = settings.get(snapshot.identity.seriesId);
+    const savedConfig = settings.get(snapshot.identity.seriesId);
     showPanel('设置');
     panel.append(el('p', '', '遮罩位置按剧集保存，其他设置全局生效。'));
     const form = el('form'); const inputs = new Map();
-    const pairing = pairingSettings();
-    form.append(pairing.section);
     const add = (key, label, type, min, max, step) => {
       const row = el('label'); row.append(el('span', '', label));
       const input = el(type === 'select' ? 'select' : 'input'); input.name = key;
       if (type === 'select') {
         for (const [value, text] of [['blur', '羽化模糊'], ['solid', '不透明遮挡']]) { const opt = el('option', '', text); opt.value = value; input.append(opt); }
-        input.value = config[key];
+        input.value = savedConfig[key];
       } else {
         input.type = type;
-        input.value = config[key]; input.min = min; input.max = max; input.step = step ?? 1; input.required = true;
+        input.value = savedConfig[key]; input.min = min; input.max = max; input.step = step ?? 1; input.required = true;
       }
       row.append(input); form.append(row); inputs.set(key, input);
     };
     add('mode', '遮挡方式', 'select'); add('blur', '模糊强度', 'number', 0, 40);
-    const shortcutDrafts = { ...DEFAULT_SHORTCUTS, ...(config.shortcuts || {}) };
+    const shortcutDrafts = { ...savedConfig.shortcuts };
     const shortcutInputs = new Map();
+    const studyRows = [];
+    const studyInput = el('input'); studyInput.type = 'checkbox'; studyInput.name = 'studyTools';
+    const fluentInput = el('input'); fluentInput.type = 'checkbox'; fluentInput.name = 'fluentSync';
+    studyInput.checked = isStudyEnabled();
+    fluentInput.checked = isFluentEnabled();
+    let featuresEdited = false;
     const shortcutSection = el('fieldset', 'bcm-shortcut-section');
     const shortcutHeader = el('div', 'bcm-shortcut-header');
     shortcutSection.append(el('legend', '', '快捷键'));
     shortcutHeader.append(el('p', 'bcm-shortcut-hint', '点击按键框录入，按 Esc 取消。'), button('恢复默认快捷键', () => {
-      Object.assign(shortcutDrafts, DEFAULT_SHORTCUTS);
-      for (const action of SHORTCUT_ACTIONS) {
-        const input = shortcutInputs.get(action.id);
-        if (input) input.value = formatShortcut(shortcutDrafts[action.id]);
+      for (const id of studyInput.checked ? shortcutInputs.keys() : CORE_SHORTCUT_IDS) {
+        shortcutDrafts[id] = DEFAULT_SHORTCUTS[id];
+        shortcutInputs.get(id).value = formatShortcut(shortcutDrafts[id]);
       }
     }, 'bcm-shortcut-reset'));
     shortcutSection.append(shortcutHeader);
@@ -371,10 +391,79 @@ function start() {
       row.append(label, control);
       shortcutSection.append(row);
       shortcutInputs.set(action.id, input);
+      if (action.feature === 'study') studyRows.push(row);
     }
     form.append(shortcutSection);
     const actions = el('div', 'bcm-panel-actions');
     const submit = el('button', 'bcm-primary', '保存设置'); submit.type = 'submit';
+    function validateShortcuts(study) {
+      const conflict = findShortcutConflict(shortcutDrafts, study ? null : CORE_SHORTCUT_IDS);
+      if (conflict) throw new Error(`快捷键冲突：「${conflict.first.label}」与「${conflict.second.label}」不能同为 ${formatShortcut(conflict.shortcut)}`);
+      const shortcuts = { ...shortcutDrafts };
+      if (!study) {
+        const coreKeys = new Set(CORE_SHORTCUT_IDS.map(id => shortcuts[id]));
+        for (const id of STUDY_SHORTCUT_IDS) if (coreKeys.has(shortcuts[id])) shortcuts[id] = '';
+      }
+      return shortcuts;
+    }
+    const extensions = el('details', 'bcm-extensions');
+    const summary = el('summary');
+    const extensionsBody = el('div', 'bcm-extensions-body');
+    function extensionCard(input, title, description) {
+      const card = el('div', 'bcm-extension-card');
+      const label = el('label', 'bcm-checkbox-row');
+      const hint = el('p', '', description); hint.id = `bcm-${input.name}-hint`;
+      input.setAttribute('aria-describedby', hint.id);
+      label.append(el('span', '', title), input);
+      card.append(label, hint);
+      return card;
+    }
+    const studyCard = extensionCard(studyInput, '启用场景记录库', '保存截图和时间点，回听、写备注或导出。关闭后仍保留记录。');
+    const fluentCard = extensionCard(fluentInput, '启用本机 Fluent 同步', '将场景发送到安装在这台电脑上的 Fluent 学习器。');
+    const pairing = pairingSettings(async draft => {
+      const shortcuts = validateShortcuts(true);
+      const seriesId = configSeries;
+      const featurePatch = { studyTools: true, fluentSync: true, shortcuts };
+      submit.disabled = studyInput.disabled = fluentInput.disabled = true;
+      try {
+        await settings.setSync({ ...draft, auto: true });
+        await saveSettings(seriesId, featurePatch, { syncNow: false });
+        void refreshSyncStatus();
+      } finally {
+        submit.disabled = studyInput.disabled = fluentInput.disabled = false;
+      }
+    });
+    function renderExtensions() {
+      const study = studyInput.checked, fluent = fluentInput.checked;
+      summary.textContent = fluent ? '扩展功能（已开启记录库与 Fluent 同步）' :
+        study ? '扩展功能（已开启记录库）' : '扩展功能（场景记录与外部联动）';
+      for (const row of studyRows) row.hidden = !study;
+      pairing.section.hidden = !fluent;
+      if (fluent && extensions.open) pairing.load();
+    }
+    studyInput.addEventListener('change', () => {
+      featuresEdited = true;
+      if (!studyInput.checked) fluentInput.checked = false;
+      renderExtensions();
+    });
+    fluentInput.addEventListener('change', () => {
+      featuresEdited = true;
+      if (fluentInput.checked) studyInput.checked = true;
+      renderExtensions();
+    });
+    extensions.addEventListener('toggle', renderExtensions);
+    fluentCard.append(pairing.section);
+    extensionsBody.append(studyCard, fluentCard);
+    extensions.append(summary, extensionsBody);
+    extensions.open = focusPairing;
+    renderExtensions();
+    refreshPanelFeatures = () => {
+      if (featuresEdited) return;
+      studyInput.checked = isStudyEnabled();
+      fluentInput.checked = isFluentEnabled();
+      renderExtensions();
+    };
+    form.append(extensions);
     actions.append(submit, button('重置本剧位置', async () => {
       const seriesId = configSeries;
       try {
@@ -389,22 +478,21 @@ function start() {
       if (!event.isTrusted || submit.disabled) return;
       const patch = {};
       for (const [key, input] of inputs) patch[key] = input.tagName === 'SELECT' ? input.value : Number(input.value);
-      const conflict = findShortcutConflict(shortcutDrafts);
-      if (conflict) {
-        notify(`快捷键冲突：「${conflict.first.label}」与「${conflict.second.label}」不能同为 ${formatShortcut(conflict.shortcut)}`, { kind: 'error' });
-        return;
-      }
-      patch.shortcuts = { ...shortcutDrafts };
+      const study = featuresEdited ? studyInput.checked : isStudyEnabled();
+      const fluent = featuresEdited ? fluentInput.checked : isFluentEnabled();
+      if (featuresEdited) Object.assign(patch, { studyTools: study, fluentSync: fluent });
       const seriesId = configSeries;
       submit.disabled = true;
       try {
+        patch.shortcuts = validateShortcuts(study);
         let savedPairing;
-        try { savedPairing = await pairing.savePreferences(); }
-        catch (error) { pairing.setStatus(error.message, 'error'); return; }
-        const saved = await settings.patch(seriesId, patch);
-        if (seriesId === configSeries) { config = saved; peek = false; paint(); }
+        if (fluent && fluentInput.checked) {
+          try { savedPairing = await pairing.savePreferences(); }
+          catch (error) { extensions.open = true; pairing.setStatus(error.message, 'error'); return; }
+        }
+        await saveSettings(seriesId, patch);
         if (form.isConnected) closePanel();
-        notify(savedPairing.auto && !savedPairing.token ? '设置已保存，配对后才会自动发送。' : '设置已保存');
+        notify(savedPairing?.auto && !savedPairing.token ? '设置已保存，配对后才会自动发送。' : '设置已保存');
       } catch (error) { fail(error); }
       finally { submit.disabled = false; }
     });
@@ -417,9 +505,76 @@ function start() {
     onHelp: showHelp, onSettings: showSettings, onSync: ids => sync.push(ids).finally(refreshSyncStatus) });
   root.append(notebook.element);
 
+  function renderDockFeatures() {
+    if (!dock) return;
+    for (const action of ['capture', 'notebook']) dock.querySelector(`[data-action="${action}"]`).hidden = !isStudyEnabled();
+    dockConnect.hidden = !isFluentEnabled() || Boolean(syncView);
+    renderSyncStatus(dockSync);
+  }
+
+  function applyFeatureState({ syncNow = true } = {}) {
+    const saved = settings.get(configSeries);
+    const wasStudyEnabled = isStudyEnabled();
+    studyEnabled = settings.hasSavedFeature('studyTools') ? saved.studyTools : saved.studyTools || inferredStudyTools;
+    fluentEnabled = studyEnabled && (settings.hasSavedFeature('fluentSync') ? saved.fluentSync : inferredFluentSync);
+    if (!fluentEnabled) { syncGeneration++; syncView = null; }
+    renderDockFeatures();
+    renderSyncStatus(notebookSync);
+    refreshPanelFeatures?.();
+    notebook.setSyncEnabled(fluentEnabled);
+    player.setPreCaptureEnabled(studyEnabled);
+    if (studyEnabled) {
+      if (!wasStudyEnabled) void repo.ready().then(updateCount).catch(error => { if (isStudyEnabled()) fail(error); });
+      resumePendingSeek();
+    } else {
+      countGeneration++;
+      if (notebook.isOpen()) void notebook.close({ immediate: true }).catch(fail);
+    }
+    if (fluentEnabled && syncNow) void catchUp();
+  }
+
+  async function inferLegacyFeatures() {
+    const revision = featureRevision;
+    await settings.ready(configSeries);
+    if (settings.hasSavedFeature('studyTools') && !settings.get(configSeries).studyTools) return;
+    if (!settings.hasSavedFeature('fluentSync')) await settings.readySync();
+    const paired = Boolean(settings.getSync().token);
+    const usedStudy = !settings.hasSavedFeature('studyTools') &&
+      (paired || settings.hasCustomizedStudyShortcut() || await repo.hasStoredNotes().catch(() => false));
+    if (revision !== featureRevision) return;
+    const patch = {};
+    if (usedStudy && !settings.hasSavedFeature('studyTools')) patch.studyTools = inferredStudyTools = true;
+    if (paired && !settings.hasSavedFeature('fluentSync') && (usedStudy || settings.get(configSeries).studyTools)) {
+      patch.fluentSync = inferredFluentSync = true;
+    }
+    if (Object.keys(patch).length) {
+      try { await settings.patch(configSeries, patch); } catch { /* Inferred features are still available this session. */ }
+    }
+  }
+
+  async function saveSettings(seriesId, patch, options) {
+    if (Object.hasOwn(patch, 'studyTools')) featureRevision++;
+    await settings.patch(seriesId, patch);
+    refreshFeatureState(options);
+  }
+
+  function resumePendingSeek() {
+    if (!snapshot || !isStudyEnabled() || initialized) return;
+    initialized = true;
+    player.resumePendingSeek().then(result => {
+      if (!result.resumed || !isStudyEnabled()) return;
+      notify('已定位记录片段');
+      player.getCurrent()?.media.play?.().catch(() => notify('已定位记录片段，点击播放继续'));
+    }).catch(fail);
+  }
+
+  function toggleNotebook() {
+    if (isStudyEnabled()) void notebook.toggle().catch(fail);
+  }
+
   async function updateCount() {
     const generation = ++countGeneration; const sid = snapshot?.identity.seriesId;
-    if (!sid) return;
+    if (!sid || !isStudyEnabled()) return;
     try {
       const total = await repo.count(sid);
       if (generation === countGeneration && dock) dock.querySelector('[data-action="notebook"]').textContent = `记录库 ${total}`;
@@ -494,7 +649,7 @@ function start() {
   }
   function toggleMask() { if (snapshot) void setMaskEnabled(!config.enabled); }
   async function capture(event) {
-    if (captureBusy || !snapshot) return;
+    if (captureBusy || !snapshot || !isStudyEnabled()) return;
     captureBusy = true;
     try {
       const current = player.getCurrent();
@@ -568,26 +723,26 @@ function start() {
       Object.assign(config, { left, top, width, height }); geometryDirty = true; schedulePaint();
     }, { signal });
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) mask.addEventListener(type, () => cancelDrag(), { signal });
-    dock = el('div', 'bcm-dock bcm-theme'); dock.setAttribute('role', 'toolbar'); dock.setAttribute('aria-label', `看剧学英语 v${VERSION}`);
+    dock = el('div', 'bcm-dock bcm-theme'); dock.setAttribute('role', 'toolbar'); dock.setAttribute('aria-label', `中文字幕遮罩 v${VERSION}`);
     for (const [name, title, action] of [
       ['version', `v${VERSION}`, showSettings], ['toggle', '遮罩 开', toggleMask], ['edit', '调节', toggleEdit],
-      ['capture', '记录', capture], ['notebook', '记录库', () => notebook.toggle().catch(fail)], ['help', '帮助', showHelp],
+      ['capture', '记录', capture], ['notebook', '记录库', toggleNotebook], ['help', '帮助', showHelp],
     ]) {
       const b = button(title, event => { try { action(event); } catch (error) { fail(error); } }, name === 'version' ? 'bcm-version-button' : '');
+      if (name === 'version') b.title = '打开设置';
       b.dataset.action = name; dock.append(b);
     }
     dockSync = syncControls();
     dockConnect = button('连接 Fluent', () => showSettings({ focusPairing: true }), 'bcm-connect-button');
     dockConnect.dataset.action = 'connect';
-    dockConnect.hidden = Boolean(syncView);
-    renderSyncStatus(dockSync);
     dock.append(dockConnect, dockSync);
+    renderDockFeatures();
     container.append(mask, dock);
     container.addEventListener('pointermove', wakeDock, { signal, passive: true });
     container.addEventListener('pointerenter', wakeDock, { signal, passive: true });
     dock.addEventListener('focusin', wakeDock, { signal });
     if (window.ResizeObserver) { resizeObserver = new ResizeObserver(schedulePaint); resizeObserver.observe(container); if (current.media) resizeObserver.observe(current.media); }
-    paint(); wakeDock(); updateCount();
+    paint(); wakeDock();
   }
   function fullscreen() {
     const full = document.fullscreenElement;
@@ -613,21 +768,16 @@ function start() {
       edit = peek = wheeling = false;
     }
     snapshot = current;
-    if (!current || current.container !== container || current.media !== prev?.media) mount(current);
+    const remount = !current || current.container !== container || current.media !== prev?.media;
+    if (remount) mount(current);
     else paint();
-    if (current?.identity.seriesId !== prev?.identity.seriesId) {
+    if (remount || current?.identity.seriesId !== prev?.identity.seriesId) {
       dock?.querySelector('[data-action="notebook"]').replaceChildren('记录库');
       updateCount();
     }
     if (current?.identity.seriesId !== prev?.identity.seriesId ||
         current?.identity.source.sourceId !== prev?.identity.source.sourceId) notebook.refreshSource();
-    if (current && !initialized) {
-      initialized = true;
-      repo.ready().then(updateCount).catch(fail);
-      player.resumePendingSeek().then(result => {
-        if (result.resumed) { notify('已定位记录片段'); player.getCurrent()?.media.play?.().catch(() => notify('已定位记录片段，点击播放继续')); }
-      }).catch(fail);
-    }
+    resumePendingSeek();
     fullscreen();
   });
   const events = new AbortController();
@@ -659,10 +809,10 @@ function start() {
     }
     if (event.repeat) return;
     let action;
-    if (spec === shortcuts.capture) action = capture;
-    else if (spec === shortcuts.notebook) action = () => notebook.toggle().catch(fail);
-    else if (spec === shortcuts.toggleMask) action = toggleMask;
+    if (spec === shortcuts.toggleMask) action = toggleMask;
     else if (spec === shortcuts.editMask) action = toggleEdit;
+    else if (isStudyEnabled() && spec === shortcuts.capture) action = capture;
+    else if (isStudyEnabled() && spec === shortcuts.notebook) action = toggleNotebook;
     if (action) {
       event.preventDefault(); event.stopImmediatePropagation();
       try { action(event); } catch (error) { fail(error); }
@@ -678,15 +828,28 @@ function start() {
   window.addEventListener('scroll', () => {
     if (!notification.hidden) schedulePaint();
   }, { capture: true, passive: true, signal: events.signal });
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
-    catchUp();
+  function refreshFeatureState(options) {
+    applyFeatureState(options);
     if (snapshot) {
-      config = settings.get(configSeries); peek = false; paint(); updateCount();
-      if (notebook.isOpen()) void notebook.refresh();
+      const saved = settings.get(configSeries);
+      if (geometryDirty) {
+        const { left, top, width, height } = config;
+        Object.assign(saved, { left, top, width, height });
+      }
+      config = saved; peek = false; paint();
     }
+  }
+  async function resumeForeground() {
+    if (document.hidden) return;
+    if (!gmGet && gmGetAsync) await settings.ready(configSeries, { refresh: true });
+    refreshFeatureState();
+    void updateCount();
+    if (isStudyEnabled() && notebook.isOpen()) void notebook.refresh();
+  }
+  document.addEventListener('visibilitychange', () => {
+    void resumeForeground().catch(fail);
   }, { signal: events.signal });
-  window.addEventListener('pageshow', event => { if (event.persisted) catchUp(); }, { signal: events.signal });
+  window.addEventListener('pageshow', event => { if (event.persisted) void resumeForeground().catch(fail); }, { signal: events.signal });
   window.addEventListener('pagehide', () => { saveGeometry(); }, { signal: events.signal });
   window.addEventListener('unload', () => {
     unsubscribe(); player.dispose(); notebook.dispose(); settings.dispose(); repo.close();
@@ -694,7 +857,8 @@ function start() {
     for (const timer of [hideTimer, wheelTimer, saveTimer, toastTimer]) clearTimeout(timer);
     if (frame != null) cancelAnimationFrame(frame);
   }, { once: true });
-  void catchUp();
+  applyFeatureState({ syncNow: false });
+  void inferLegacyFeatures().then(refreshFeatureState).catch(fail);
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });

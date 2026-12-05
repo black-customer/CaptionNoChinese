@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili 剧集双语字幕羽化遮罩与生词本 (看剧学英语)
 // @namespace    https://github.com/CaptionNoChinese
-// @version      3.2.1
-// @description  中文字幕遮罩、单键静默记录、按集整理备注，以及 JSON、Markdown 和 HTML 导出。
+// @version      3.3.0
+// @description  专注遮挡 B 站内嵌双语字幕中的中文，按剧集记忆遮罩位置，支持羽化模糊与按住/悬停临时查看；可选开启本地场景记录与导出。
 // @author       black-customer
 // @homepageURL  https://github.com/black-customer/CaptionNoChinese
 // @supportURL   https://github.com/black-customer/CaptionNoChinese/issues

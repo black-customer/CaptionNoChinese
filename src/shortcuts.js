@@ -37,12 +37,14 @@ const DISPLAY_KEYS = {
 };
 
 export const SHORTCUT_ACTIONS = Object.freeze([
-    { id: 'capture', label: '一键记录此句', scope: 'global', allowModifierOnly: false },
-    { id: 'notebook', label: '开关记录库', scope: 'global', allowModifierOnly: false },
-    { id: 'toggleMask', label: '开关遮罩', scope: 'global', allowModifierOnly: false },
-    { id: 'editMask', label: '遮罩位置调节', scope: 'global', allowModifierOnly: false },
-    { id: 'peek', label: '按住临时查看中文', scope: 'global', allowModifierOnly: true }
+    { id: 'toggleMask', label: '开关遮罩', scope: 'global', feature: 'core', allowModifierOnly: false },
+    { id: 'editMask', label: '遮罩位置调节', scope: 'global', feature: 'core', allowModifierOnly: false },
+    { id: 'peek', label: '按住临时查看中文', scope: 'global', feature: 'core', allowModifierOnly: true },
+    { id: 'capture', label: '一键记录此句', scope: 'global', feature: 'study', allowModifierOnly: false },
+    { id: 'notebook', label: '开关记录库', scope: 'global', feature: 'study', allowModifierOnly: false }
 ]);
+export const CORE_SHORTCUT_IDS = Object.freeze(SHORTCUT_ACTIONS.filter(action => action.feature === 'core').map(action => action.id));
+export const STUDY_SHORTCUT_IDS = Object.freeze(SHORTCUT_ACTIONS.filter(action => action.feature === 'study').map(action => action.id));
 
 export const DEFAULT_SHORTCUTS = Object.freeze({
     capture: 'C',
@@ -168,9 +170,11 @@ export function formatShortcut(spec) {
 }
 
 /** Find duplicate non-empty shortcuts. */
-export function findShortcutConflict(shortcuts) {
+export function findShortcutConflict(shortcuts, allowedIds = null) {
+    const allowed = allowedIds && new Set(allowedIds);
     const seen = new Map();
     for (const action of SHORTCUT_ACTIONS) {
+        if (allowed && !allowed.has(action.id)) continue;
         const value = shortcuts?.[action.id];
         if (!value) continue;
         if (seen.has(value)) {
