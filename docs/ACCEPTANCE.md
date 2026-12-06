@@ -1,5 +1,12 @@
 # 验收与发布检查
 
+## v3.3.1 设置入口优化与安装说明完善
+
+- `npm run check` 在 Windows / Node.js 24.13.0 下通过 91 项测试，重建 `.user.js` 和 `.meta.js`，脚本语法检查通过。
+- `npm run test:browser` 在独立配置的无头 Edge 下通过 23 项测试，无 `pageerror`。核对工具栏按钮 `设置 / 遮罩 开 / 调节 / 帮助`、设置与帮助面板标题右侧版本号 `v3.3.1`、1280×850 与 390×780 下无横向溢出，以及三层扩展开关与数据保留逻辑。
+- 2026-12-07 在独立 Edge 配置直接注入构建产物，打开真实 B 站视频第 2 P（[植物学双语合集第 2 P](https://www.bilibili.com/video/BV1NE421A72S/?p=2)），核对四项工具栏文案、点击「设置」展开扩展功能与 Fluent 说明、纯净模式按 `C` / `Alt + B` 不创建记录数据库，并截取羽化遮罩与按住 `Alt` 临时查看的真实对比图 [preview-compare.png](images/preview-compare.png)。
+- 现场待验收：通过 ScriptCat / Tampermonkey 覆盖升级到 `v3.3.1` 并核对 ScriptCat 商店同步后的图文展示与「安装脚本」按钮流程。
+
 ## v3.3.0 纯净字幕遮罩与可选扩展
 
 - `npm run check` 在 Windows / Node.js 24.13.0 下通过 91 项测试，重建 `.user.js` 和 `.meta.js`，脚本语法检查通过。覆盖扩展开关级联、旧快捷键推断、只读历史探测、抓拍资源释放和关闭同步后停止排队发送。

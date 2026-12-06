@@ -148,7 +148,6 @@
   pointer-events: auto;
 }
 .bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }
-.bcm-dock .bcm-version-button { color: var(--bcm-muted); }
 .bcm-dock .bcm-connect-button { background: var(--bcm-subtle); }
 .bcm-dock .bcm-connect-button:hover { background: var(--bcm-hover); }
 .bcm-sync-controls {
@@ -203,7 +202,9 @@
   box-shadow: var(--bcm-shadow);
   pointer-events: auto;
 }
-.bcm-panel h2 { margin: 0 0 8px; font-size: 21px; font-weight: 700; }
+.bcm-panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 8px; }
+.bcm-panel h2 { margin: 0; font-size: 21px; font-weight: 700; }
+.bcm-panel-version { font-size: 12px; color: var(--bcm-muted); font-variant-numeric: tabular-nums; }
 .bcm-panel p { margin: 8px 0 16px; color: var(--bcm-muted); }
 .bcm-panel form > label {
   display: grid;

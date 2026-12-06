@@ -21,7 +21,7 @@ async function boot(page) {
     body: route.request().url().includes('/__bcm__/bundle.js') ? script : fixture,
   }));
   await page.goto(url);
-  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.3.0');
+  await expect(page.locator('#bcm-app')).toHaveAttribute('data-version', '3.3.1');
   await expect(page.locator('.bcm-dock')).toBeVisible();
   await page.waitForFunction(() => document.querySelector('video').readyState >= 2);
 }
@@ -83,8 +83,8 @@ test('fresh installs leave capture keys, storage and playback alone and allow re
     window.GM_getValue = (key, fallback) => fallback;
   });
   await boot(page);
-  const dock = page.getByRole('toolbar', { name: '中文字幕遮罩 v3.3.0' });
-  await expect(dock.getByRole('button')).toHaveText(['v3.3.0', '遮罩 开', '调节', '帮助']);
+  const dock = page.getByRole('toolbar', { name: '中文字幕遮罩 v3.3.1' });
+  await expect(dock.getByRole('button')).toHaveText(['设置', '遮罩 开', '调节', '帮助']);
   await page.locator('.bpx-player-video-wrap').focus();
   await page.keyboard.press('c');
   await page.keyboard.press('Alt+b');
@@ -100,14 +100,15 @@ test('fresh installs leave capture keys, storage and playback alone and allow re
     await expect(panel.locator('dt')).toHaveCount(4);
     await expect(panel).not.toContainText(/Fluent|一键记录|开关记录库/);
     expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-    await panel.screenshot({ path: `artifacts/v3.3.0-mask-help-${width}.png` });
+    await panel.screenshot({ path: `artifacts/v3.3.1-mask-help-${width}.png` });
     await page.keyboard.press('Escape');
     await dockClick(page, 'version');
+    await expect(panel.locator('.bcm-panel-version')).toHaveText('v3.3.1');
     await expect(panel.locator('details')).toHaveJSProperty('open', false);
     await expect(panel.locator('[data-shortcut-action]:visible')).toHaveCount(3);
     await expect(panel.locator('.bcm-pairing-body')).toBeHidden();
     expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-    await panel.screenshot({ path: `artifacts/v3.3.0-mask-settings-${width}.png` });
+    await panel.screenshot({ path: `artifacts/v3.3.1-mask-settings-${width}.png` });
     await page.keyboard.press('Escape');
   }
   expect(await page.evaluate(async () => ({ ...backgroundWork, databases: await indexedDB.databases() })))
@@ -176,7 +177,7 @@ test('extensions opt into capture and Fluent separately and preserve data when s
     for (const area of [panel, notebook]) {
       expect(await area.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     }
-    await panel.screenshot({ path: `artifacts/v3.3.0-extensions-${width}.png` });
+    await panel.screenshot({ path: `artifacts/v3.3.1-extensions-${width}.png` });
   }
   await page.getByLabel('配对口令').fill('transition-code');
   await page.getByRole('button', { name: '一键连接并开启自动同步' }).click();
@@ -515,23 +516,23 @@ test('desktop and narrow layouts keep controls inside the viewport',async({page}
   await page.keyboard.press('Escape');
   await dockClick(page, 'capture');
   await expect(page.locator('.bcm-notification')).toHaveText('已记录 00:42');
-  await page.screenshot({path:'artifacts/v3.3.0-desktop-player.png'});
+  await page.screenshot({path:'artifacts/v3.3.1-desktop-player.png'});
   await dockClick(page, 'notebook');
   await expect(page.locator('.bcm-note-image')).toBeVisible();
   await expect(page.locator('.bcm-notification')).toBeHidden();
-  await page.screenshot({path:'artifacts/v3.3.0-desktop.png'});
+  await page.screenshot({path:'artifacts/v3.3.1-desktop.png'});
   await page.setViewportSize({width:390,height:780});
   const notebook = page.locator('.bcm-notebook');
   await expect(notebook).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await expect(dock).toHaveCSS('top', '48px');
   expect(await notebook.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
   expect(await notebook.locator('.bcm-notebook-scroll').evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.3.0-narrow.png'});
+  await page.screenshot({path:'artifacts/v3.3.1-narrow.png'});
   await notebook.getByRole('button', { name: '设置' }).click();
   const panel = page.locator('.bcm-panel');
   await expect(panel).toHaveCSS('color-scheme', 'light');
   expect(await panel.evaluate(el => el.scrollWidth > el.clientWidth + 1)).toBe(false);
-  await page.screenshot({path:'artifacts/v3.3.0-narrow-settings.png'});
+  await page.screenshot({path:'artifacts/v3.3.1-narrow-settings.png'});
   expect(errors).toEqual([]);
 });
 
@@ -791,7 +792,7 @@ test('GM4 pairs from one pasted code after saving and keeps compact controls on 
     expect(checkboxWidth).toBe(18);
     expect(checkboxHeight).toBe(18);
     expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-    await panel.screenshot({ path: `artifacts/v3.3.0-pairing-${width}.png` });
+    await panel.screenshot({ path: `artifacts/v3.3.1-pairing-${width}.png` });
   }
   await base.fill('http://localhost:8777');
   await code.fill('http://localhost:8082#gm4-pair-code');

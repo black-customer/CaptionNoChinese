@@ -156,7 +156,7 @@ function exportHtml({ notes, exportedAt }, scopeLabel) {
 }
 
 /** Non-modal notebook. The caller owns attachment and fullscreen placement. */
-export function createNotebook({ repo, player, notify = () => {}, version = '3.3.0',
+export function createNotebook({ repo, player, notify = () => {}, version = '3.3.1',
     onChange = () => {}, onOpen, onHelp, onSettings, onSync, syncControls, syncEnabled = false }) {
     let opened = false;
     let disposed = false;

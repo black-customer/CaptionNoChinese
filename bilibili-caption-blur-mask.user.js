@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili 剧集双语字幕羽化遮罩与生词本 (看剧学英语)
 // @namespace    https://github.com/CaptionNoChinese
-// @version      3.3.0
+// @version      3.3.1
 // @description  专注遮挡 B 站内嵌双语字幕中的中文，按剧集记忆遮罩位置，支持羽化模糊与按住/悬停临时查看；可选开启本地场景记录与导出。
 // @author       black-customer
 // @homepageURL  https://github.com/black-customer/CaptionNoChinese
@@ -2338,7 +2338,7 @@
     player,
     notify = () => {
     },
-    version = "3.3.0",
+    version = "3.3.1",
     onChange = () => {
     },
     onOpen,
@@ -3283,7 +3283,6 @@
   pointer-events: auto;
 }
 .bcm-dock.bcm-idle:not(:hover):not(:focus-within) { opacity: 0; pointer-events: none; }
-.bcm-dock .bcm-version-button { color: var(--bcm-muted); }
 .bcm-dock .bcm-connect-button { background: var(--bcm-subtle); }
 .bcm-dock .bcm-connect-button:hover { background: var(--bcm-hover); }
 .bcm-sync-controls {
@@ -3338,7 +3337,9 @@
   box-shadow: var(--bcm-shadow);
   pointer-events: auto;
 }
-.bcm-panel h2 { margin: 0 0 8px; font-size: 21px; font-weight: 700; }
+.bcm-panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 8px; }
+.bcm-panel h2 { margin: 0; font-size: 21px; font-weight: 700; }
+.bcm-panel-version { font-size: 12px; color: var(--bcm-muted); font-variant-numeric: tabular-nums; }
 .bcm-panel p { margin: 8px 0 16px; color: var(--bcm-muted); }
 .bcm-panel form > label {
   display: grid;
@@ -3498,7 +3499,7 @@
   var notebook_default = ".bcm-notebook {\n  position: absolute;\n  inset-block: 0;\n  inset-inline-end: 0;\n  display: flex;\n  flex-direction: column;\n  box-sizing: border-box;\n  width: min(432px, 100%);\n  overflow: hidden;\n  border-inline-start: 1px solid var(--bcm-line);\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  box-shadow: -12px 0 32px rgb(15 23 42 / 10%);\n  pointer-events: auto;\n}\n.bcm-notebook:focus { outline: none; }\n.bcm-notebook h2, .bcm-notebook h3, .bcm-notebook p { margin: 0; padding: 0; }\n.bcm-notebook-header {\n  flex: none;\n  padding: 18px 18px 16px;\n  border-block-end: 1px solid var(--bcm-line);\n  background: var(--bcm-bg);\n}\n.bcm-heading-row, .bcm-header-tools, .bcm-toolbar {\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n.bcm-notebook .bcm-notebook-title {\n  margin-inline-end: auto;\n  font-size: 21px;\n  line-height: 1.3;\n  font-weight: 700;\n}\n.bcm-notebook .bcm-subtitle { margin-block: 4px 14px; color: var(--bcm-muted); }\n.bcm-notebook .bcm-button {\n  appearance: none;\n  min-height: 34px;\n  max-width: 100%;\n  margin: 0;\n  padding: 6px 8px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 6px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n  font-size: 13px;\n  line-height: 1.35;\n  text-align: center;\n  overflow-wrap: anywhere;\n  cursor: pointer;\n  touch-action: manipulation;\n}\n.bcm-notebook .bcm-button:hover:not(:disabled) { background: var(--bcm-hover); }\n.bcm-notebook .bcm-button-primary {\n  border-color: var(--bcm-primary);\n  background: var(--bcm-primary);\n  color: var(--bcm-primary-ink);\n  font-weight: 600;\n}\n.bcm-notebook .bcm-button-primary:hover:not(:disabled) { background: var(--bcm-primary-hover); }\n.bcm-notebook .bcm-button-quiet { background: transparent; border-color: transparent; }\n.bcm-notebook .bcm-delete { color: var(--bcm-muted); }\n.bcm-notebook .bcm-delete:hover:not(:disabled) { color: var(--bcm-danger); background: var(--bcm-danger-bg); }\n\n.bcm-notebook-scroll {\n  flex: 1;\n  min-height: 0;\n  overflow: auto;\n  overscroll-behavior: contain;\n  scrollbar-color: var(--bcm-line-strong) var(--bcm-bg);\n  scrollbar-width: thin;\n}\n.bcm-filters { display: grid; gap: 8px; padding: 16px 18px 12px; }\n.bcm-field { display: grid; gap: 6px; min-width: 0; }\n.bcm-label { color: var(--bcm-muted); font-size: 12px; line-height: 1.4; }\n.bcm-filter-row { display: grid; grid-template-columns: minmax(0, 132px) minmax(0, 1fr); gap: 8px; }\n.bcm-notebook .bcm-input, .bcm-notebook .bcm-select {\n  appearance: auto;\n  display: block;\n  width: 100%;\n  min-width: 0;\n  min-height: 38px;\n  margin: 0;\n  padding: 7px 9px;\n  border: 1px solid var(--bcm-line-strong);\n  border-radius: 7px;\n  background: var(--bcm-bg);\n  color: var(--bcm-text);\n}\n.bcm-notebook .bcm-input::placeholder { color: var(--bcm-muted); opacity: 1; }\n.bcm-notebook textarea.bcm-input { min-height: 66px; resize: vertical; overflow-wrap: anywhere; background: var(--bcm-subtle); }\n.bcm-notebook textarea.bcm-input:focus { background: var(--bcm-bg); }\n.bcm-result-summary, .bcm-page-label, .bcm-save-state {\n  color: var(--bcm-muted);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n}\n.bcm-notices, .bcm-undo, .bcm-import-preview {\n  margin: 0 18px 12px;\n  padding: 10px 12px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  overflow-wrap: anywhere;\n}\n.bcm-notices, .bcm-undo { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }\n.bcm-notices > span, .bcm-undo > span { flex: 1 1 180px; }\n.bcm-notice-error { color: var(--bcm-danger); background: var(--bcm-danger-bg); }\n.bcm-notebook .bcm-import-preview h3 { font-size: 15px; margin-block-end: 6px; }\n.bcm-notebook .bcm-import-preview p { margin-block-end: 10px; }\n\n.bcm-note-list { padding-inline: 18px; }\n.bcm-note {\n  display: grid;\n  min-width: 0;\n  gap: 10px;\n  padding-block: 16px 18px;\n  border-block-start: 1px solid var(--bcm-line);\n}\n.bcm-meta-tags { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }\n.bcm-tag-series, .bcm-tag-episode {\n  max-width: 100%;\n  padding: 3px 8px;\n  border: 1px solid var(--bcm-line);\n  border-radius: 14px;\n  background: var(--bcm-subtle);\n  color: #374151;\n  font-size: 12px;\n  overflow-wrap: anywhere;\n}\n.bcm-tag-series { font-weight: 600; }\n.bcm-tag-episode { background: var(--bcm-bg); }\n.bcm-image-placeholder {\n  display: grid;\n  place-items: center;\n  aspect-ratio: 16 / 9;\n  overflow: hidden;\n  border-radius: 8px;\n  background: var(--bcm-subtle);\n  color: var(--bcm-muted);\n  font-size: 13px;\n  text-align: center;\n}\n.bcm-note-image { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }\n.bcm-playback-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }\n.bcm-notebook .bcm-play-button { font-variant-numeric: tabular-nums; font-weight: 600; }\n.bcm-save-state { text-align: end; }\n.bcm-save-error { color: var(--bcm-danger); }\n.bcm-empty { padding: 26px 0; border-block-start: 1px solid var(--bcm-line); color: var(--bcm-muted); }\n.bcm-notebook .bcm-empty h3 { margin-block-end: 6px; color: var(--bcm-text); font-size: 16px; }\n.bcm-pagination {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n  padding: 12px 18px;\n  border-block-start: 1px solid var(--bcm-line);\n}\n.bcm-notebook .bcm-storage-note { padding: 12px 18px 18px; color: var(--bcm-muted); font-size: 12px; }\n\n@media (max-width: 440px) {\n  .bcm-notebook-header, .bcm-filters, .bcm-note-list, .bcm-pagination { padding-inline: 12px; }\n  .bcm-notebook-header .bcm-toolbar .bcm-button { padding-inline: 6px; font-size: 12px; }\n  .bcm-notices, .bcm-undo, .bcm-import-preview { margin-inline: 12px; }\n  .bcm-notebook .bcm-input, .bcm-notebook .bcm-select { font-size: 16px; }\n}\n@media (max-height: 420px) {\n  .bcm-notebook-header { padding-block: 8px; }\n  .bcm-notebook .bcm-subtitle { display: none; }\n  .bcm-notebook-header .bcm-toolbar { margin-block-start: 6px; }\n}\n@media (forced-colors: active) {\n  .bcm-notebook { border-color: CanvasText; }\n  .bcm-notebook .bcm-button { border-color: ButtonText; }\n}\n";
 
   // src/main.js
-  var VERSION = "3.3.0";
+  var VERSION = "3.3.1";
   var clamp = (n, low, high) => Math.max(low, Math.min(high, n));
   var BUTTON_LIKE = 'button, a[href], summary, [role="button"], [role="link"]';
   var SLIDER_LIKE = 'input[type="range"], [role="slider"]';
@@ -3665,10 +3666,13 @@
       target?.focus();
       wakeDock();
     }
-    function showPanel(title) {
+    function showPanel(title, versionTag = "") {
       refreshPanelFeatures = void 0;
       panelReturnFocus = getDeepActiveElement();
-      panel.replaceChildren(el("h2", "", title));
+      const head = el("div", "bcm-panel-head");
+      head.append(el("h2", "", title));
+      if (versionTag) head.append(el("span", "bcm-panel-version", versionTag));
+      panel.replaceChildren(head);
       panel.setAttribute("aria-label", title);
       panel.hidden = false;
       panel.inert = false;
@@ -3677,8 +3681,8 @@
     }
     function showHelp() {
       const shortcuts = settings.get(snapshot?.identity.seriesId).shortcuts;
-      showPanel("操作帮助");
-      panel.append(el("p", "", "用遮罩盖住内嵌双语字幕中的中文。悬停或按住查看键可临时看中文，双击遮罩可拖动或调整大小。遮罩位置按剧集保存。"));
+      showPanel("操作帮助", `v${VERSION}`);
+      panel.append(el("p", "", "用遮罩盖住内嵌双语字幕中的中文。悬停或按住查看键可临时看中文，双击遮罩可拖动或调整大小。遮罩位置按剧集保存（Mac 按 Option 对应 Alt）。"));
       const list = el("dl");
       for (const { id, label, feature } of SHORTCUT_ACTIONS) {
         if (feature === "study" && !isStudyEnabled()) continue;
@@ -3693,7 +3697,7 @@
         const hint = shortcuts.capture ? `按 ${formatShortcut(shortcuts.capture)}` : "点击「记录」";
         panel.append(el("p", "", `看剧时${hint}即可记录。打开记录库可回听、写备注和导出。JSON 可重新导入，HTML 可离线查看截图，Markdown 便于整理文字。`));
       } else {
-        panel.append(el("p", "", "如需截图记录与导出，可在设置底部的「扩展功能」中开启。"));
+        panel.append(el("p", "", "如需截图记录与导出，可点击工具栏「设置」，在底部「扩展功能」中开启。"));
       }
       const done = button2("关闭", closePanel, "bcm-primary");
       panel.append(done);
@@ -3821,7 +3825,7 @@
     function showSettings({ focusPairing = false } = {}) {
       if (!snapshot) return;
       const savedConfig = settings.get(snapshot.identity.seriesId);
-      showPanel("设置");
+      showPanel("设置", `v${VERSION}`);
       panel.append(el("p", "", "遮罩位置按剧集保存，其他设置全局生效。"));
       const form = el("form");
       const inputs = /* @__PURE__ */ new Map();
@@ -3964,7 +3968,7 @@
         return card;
       }
       const studyCard = extensionCard(studyInput, "启用场景记录库", "保存截图和时间点，回听、写备注或导出。关闭后仍保留记录。");
-      const fluentCard = extensionCard(fluentInput, "启用本机 Fluent 同步", "将场景发送到安装在这台电脑上的 Fluent 学习器。");
+      const fluentCard = extensionCard(fluentInput, "启用本机 Fluent 同步", "仅限配套桌面学习器 Fluent 用户，普通看剧与记录库无需开启。");
       const pairing = pairingSettings(async (draft) => {
         const shortcuts = validateShortcuts(true);
         const seriesId = configSeries;
@@ -4351,7 +4355,7 @@
       dock.setAttribute("role", "toolbar");
       dock.setAttribute("aria-label", `中文字幕遮罩 v${VERSION}`);
       for (const [name, title, action] of [
-        ["version", `v${VERSION}`, showSettings],
+        ["version", "设置", showSettings],
         ["toggle", "遮罩 开", toggleMask],
         ["edit", "调节", toggleEdit],
         ["capture", "记录", capture],
@@ -4365,7 +4369,7 @@
             fail2(error);
           }
         }, name === "version" ? "bcm-version-button" : "");
-        if (name === "version") b.title = "打开设置";
+        if (name === "version") b.title = `打开设置（v${VERSION}）`;
         b.dataset.action = name;
         dock.append(b);
       }

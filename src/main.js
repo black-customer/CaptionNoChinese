@@ -152,16 +152,20 @@ function start() {
     target?.focus();
     wakeDock();
   }
-  function showPanel(title) {
+  function showPanel(title, versionTag = '') {
     refreshPanelFeatures = undefined;
-    panelReturnFocus = getDeepActiveElement(); panel.replaceChildren(el('h2', '', title));
+    panelReturnFocus = getDeepActiveElement();
+    const head = el('div', 'bcm-panel-head');
+    head.append(el('h2', '', title));
+    if (versionTag) head.append(el('span', 'bcm-panel-version', versionTag));
+    panel.replaceChildren(head);
     panel.setAttribute('aria-label', title);
     panel.hidden = false; panel.inert = false; panel.scrollTop = 0; wakeDock();
   }
   function showHelp() {
     const shortcuts = settings.get(snapshot?.identity.seriesId).shortcuts;
-    showPanel('操作帮助');
-    panel.append(el('p', '', '用遮罩盖住内嵌双语字幕中的中文。悬停或按住查看键可临时看中文，双击遮罩可拖动或调整大小。遮罩位置按剧集保存。'));
+    showPanel('操作帮助', `v${VERSION}`);
+    panel.append(el('p', '', '用遮罩盖住内嵌双语字幕中的中文。悬停或按住查看键可临时看中文，双击遮罩可拖动或调整大小。遮罩位置按剧集保存（Mac 按 Option 对应 Alt）。'));
     const list = el('dl');
     for (const { id, label, feature } of SHORTCUT_ACTIONS) {
       if (feature === 'study' && !isStudyEnabled()) continue;
@@ -176,7 +180,7 @@ function start() {
       const hint = shortcuts.capture ? `按 ${formatShortcut(shortcuts.capture)}` : '点击「记录」';
       panel.append(el('p', '', `看剧时${hint}即可记录。打开记录库可回听、写备注和导出。JSON 可重新导入，HTML 可离线查看截图，Markdown 便于整理文字。`));
     } else {
-      panel.append(el('p', '', '如需截图记录与导出，可在设置底部的「扩展功能」中开启。'));
+      panel.append(el('p', '', '如需截图记录与导出，可点击工具栏「设置」，在底部「扩展功能」中开启。'));
     }
     const done = button('关闭', closePanel, 'bcm-primary'); panel.append(done); done.focus();
   }
@@ -299,7 +303,7 @@ function start() {
   function showSettings({ focusPairing = false } = {}) {
     if (!snapshot) return;
     const savedConfig = settings.get(snapshot.identity.seriesId);
-    showPanel('设置');
+    showPanel('设置', `v${VERSION}`);
     panel.append(el('p', '', '遮罩位置按剧集保存，其他设置全局生效。'));
     const form = el('form'); const inputs = new Map();
     const add = (key, label, type, min, max, step) => {
@@ -419,7 +423,7 @@ function start() {
       return card;
     }
     const studyCard = extensionCard(studyInput, '启用场景记录库', '保存截图和时间点，回听、写备注或导出。关闭后仍保留记录。');
-    const fluentCard = extensionCard(fluentInput, '启用本机 Fluent 同步', '将场景发送到安装在这台电脑上的 Fluent 学习器。');
+    const fluentCard = extensionCard(fluentInput, '启用本机 Fluent 同步', '仅限配套桌面学习器 Fluent 用户，普通看剧与记录库无需开启。');
     const pairing = pairingSettings(async draft => {
       const shortcuts = validateShortcuts(true);
       const seriesId = configSeries;
@@ -725,11 +729,11 @@ function start() {
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) mask.addEventListener(type, () => cancelDrag(), { signal });
     dock = el('div', 'bcm-dock bcm-theme'); dock.setAttribute('role', 'toolbar'); dock.setAttribute('aria-label', `中文字幕遮罩 v${VERSION}`);
     for (const [name, title, action] of [
-      ['version', `v${VERSION}`, showSettings], ['toggle', '遮罩 开', toggleMask], ['edit', '调节', toggleEdit],
+      ['version', '设置', showSettings], ['toggle', '遮罩 开', toggleMask], ['edit', '调节', toggleEdit],
       ['capture', '记录', capture], ['notebook', '记录库', toggleNotebook], ['help', '帮助', showHelp],
     ]) {
       const b = button(title, event => { try { action(event); } catch (error) { fail(error); } }, name === 'version' ? 'bcm-version-button' : '');
-      if (name === 'version') b.title = '打开设置';
+      if (name === 'version') b.title = `打开设置（v${VERSION}）`;
       b.dataset.action = name; dock.append(b);
     }
     dockSync = syncControls();
